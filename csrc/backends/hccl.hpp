@@ -131,65 +131,89 @@ private:
         uint32_t* layers = nullptr;
         uint32_t num_layers = 0;
         DG_HCCL_CHECK(HcclRankGraphGetLayers(comm, &layers, &num_layers));
+
         const char* env_layer = std::getenv("DG_HCCL_LAYER");
-        const uint32_t layer_idx = env_layer != nullptr ? static_cast<uint32_t>(std::stoul(env_layer)) : 1u;
-        DJ_HOST_ASSERT(num_layers > layer_idx,
-                       "UBMEM requested network layer {}; got {} layers", layer_idx, num_layers);
-        const uint32_t layer = layers[layer_idx];
-        if (rank_idx == 0) {
-            std::fprintf(stderr, "[DeepGEMM HCCL] num_layers=%u, selected layer_idx=%u (layer_id=%u)\n",
-                         num_layers, layer_idx, layer);
-            for (uint32_t i = 0; i < num_layers; ++i) {
-                CommLink* links = nullptr;
-                uint32_t num_links = 0;
-                if (HcclRankGraphGetLinks(comm, layers[i], 0, 1, &links, &num_links) == HCCL_SUCCESS) {
-                    std::fprintf(stderr, "  layer[%u]=%u (0->1): %u links, protocols:", i, layers[i], num_links);
-                    for (uint32_t k = 0; k < num_links; ++k)
-                        std::fprintf(stderr, " %d", static_cast<int>(links[k].linkAttr.linkProtocol));
-                    std::fprintf(stderr, "\n");
+        const std::string layer_mode = env_layer != nullptr ? std::string(env_layer) : std::string("1");
+        const bool is_hybrid = (layer_mode == "hybrid" or layer_mode == "auto");
+
+        auto acquire_and_resolve = [&](std::vector<HcclChannelDesc>& descriptors) {
+            if (descriptors.empty())
+                return;
+            std::vector<ChannelHandle> channels(descriptors.size(), 0);
+            DG_HCCL_CHECK(HcclChannelAcquire(
+                comm,
+                CommEngine::COMM_ENGINE_AIV,
+                descriptors.data(),
+                static_cast<uint32_t>(descriptors.size()),
+                channels.data()));
+
+            for (uint32_t idx = 0; idx < descriptors.size(); ++idx) {
+                uint32_t num_remote_memories = 0;
+                CommMem* remote_memories = nullptr;
+                char** memory_tags = nullptr;
+                DG_HCCL_CHECK(HcclChannelGetRemoteMems(
+                    comm,
+                    channels[idx],
+                    &num_remote_memories,
+                    &remote_memories,
+                    &memory_tags));
+                DJ_HOST_ASSERT(num_remote_memories > 0 and remote_memories != nullptr and memory_tags != nullptr);
+                bool found = false;
+                for (uint32_t memory_idx = 0; memory_idx < num_remote_memories; ++memory_idx) {
+                    if (memory_tags[memory_idx] == nullptr or memory_tag != memory_tags[memory_idx])
+                        continue;
+                    DJ_HOST_ASSERT(remote_memories[memory_idx].size == num_bytes);
+                    peer_ptrs[descriptors[idx].remoteRank] =
+                        reinterpret_cast<uint64_t>(remote_memories[memory_idx].addr);
+                    found = true;
+                    break;
+                }
+                DJ_HOST_ASSERT(found);
+            }
+        };
+
+        if (is_hybrid) {
+            DJ_HOST_ASSERT(num_layers > 1, "Hybrid UBMEM requires at least 2 layers; got {}", num_layers);
+            std::vector<HcclChannelDesc> layer0_descs;
+            std::vector<HcclChannelDesc> layer1_descs;
+            for (uint32_t peer_rank_idx = 0; peer_rank_idx < num_ranks; ++peer_rank_idx) {
+                if (peer_rank_idx == rank_idx)
+                    continue;
+                HcclChannelDesc desc{};
+                if (try_make_peer_descriptor(comm, layers[0], rank_idx, peer_rank_idx, &memory_handle, desc)) {
+                    layer0_descs.push_back(desc);
+                } else {
+                    const bool ok = try_make_peer_descriptor(comm, layers[1], rank_idx, peer_rank_idx, &memory_handle, desc);
+                    DJ_HOST_ASSERT(ok, "No UBMEM link from rank {} to peer {} on layer {} or {}",
+                                   rank_idx, peer_rank_idx, layers[0], layers[1]);
+                    layer1_descs.push_back(desc);
                 }
             }
-        }
-
-        std::vector<HcclChannelDesc> descriptors;
-        descriptors.reserve(num_ranks - 1);
-        for (uint32_t peer_rank_idx = 0; peer_rank_idx < num_ranks; ++peer_rank_idx) {
-            if (peer_rank_idx == rank_idx)
-                continue;
-            descriptors.push_back(make_peer_descriptor(
-                comm, layer, rank_idx, peer_rank_idx, &memory_handle));
-        }
-
-        std::vector<ChannelHandle> channels(descriptors.size(), 0);
-        DG_HCCL_CHECK(HcclChannelAcquire(
-            comm,
-            CommEngine::COMM_ENGINE_AIV,
-            descriptors.data(),
-            static_cast<uint32_t>(descriptors.size()),
-            channels.data()));
-
-        for (uint32_t idx = 0; idx < descriptors.size(); ++idx) {
-            uint32_t num_remote_memories = 0;
-            CommMem* remote_memories = nullptr;
-            char** memory_tags = nullptr;
-            DG_HCCL_CHECK(HcclChannelGetRemoteMems(
-                comm,
-                channels[idx],
-                &num_remote_memories,
-                &remote_memories,
-                &memory_tags));
-            DJ_HOST_ASSERT(num_remote_memories > 0 and remote_memories != nullptr and memory_tags != nullptr);
-            bool found = false;
-            for (uint32_t memory_idx = 0; memory_idx < num_remote_memories; ++memory_idx) {
-                if (memory_tags[memory_idx] == nullptr or memory_tag != memory_tags[memory_idx])
-                    continue;
-                DJ_HOST_ASSERT(remote_memories[memory_idx].size == num_bytes);
-                peer_ptrs[descriptors[idx].remoteRank] =
-                    reinterpret_cast<uint64_t>(remote_memories[memory_idx].addr);
-                found = true;
-                break;
+            if (rank_idx == 0) {
+                std::fprintf(stderr, "[DeepGEMM HCCL] mode=hybrid num_layers=%u layer0(%u)_peers=%zu layer1(%u)_peers=%zu\n",
+                             num_layers, layers[0], layer0_descs.size(), layers[1], layer1_descs.size());
             }
-            DJ_HOST_ASSERT(found);
+            // Acquire intra-node layer0 channels first, then inter-node layer1 channels to avoid deadlock
+            acquire_and_resolve(layer0_descs);
+            acquire_and_resolve(layer1_descs);
+        } else {
+            const uint32_t layer_idx = static_cast<uint32_t>(std::stoul(layer_mode));
+            DJ_HOST_ASSERT(num_layers > layer_idx,
+                           "UBMEM requested network layer {}; got {} layers", layer_idx, num_layers);
+            const uint32_t layer = layers[layer_idx];
+            if (rank_idx == 0) {
+                std::fprintf(stderr, "[DeepGEMM HCCL] mode=single num_layers=%u selected layer_idx=%u (layer_id=%u)\n",
+                             num_layers, layer_idx, layer);
+            }
+            std::vector<HcclChannelDesc> descriptors;
+            descriptors.reserve(num_ranks - 1);
+            for (uint32_t peer_rank_idx = 0; peer_rank_idx < num_ranks; ++peer_rank_idx) {
+                if (peer_rank_idx == rank_idx)
+                    continue;
+                descriptors.push_back(make_peer_descriptor(
+                    comm, layer, rank_idx, peer_rank_idx, &memory_handle));
+            }
+            acquire_and_resolve(descriptors);
         }
     }
 
@@ -200,23 +224,23 @@ private:
         return *pool;
     }
 
-    static HcclChannelDesc make_peer_descriptor(
+    static bool try_make_peer_descriptor(
         HcclComm comm,
         uint32_t layer,
         uint32_t rank_idx,
         uint32_t peer_rank_idx,
-        HcclMemHandle* memory_handle) {
+        HcclMemHandle* memory_handle,
+        HcclChannelDesc& descriptor) {
         CommLink* links = nullptr;
         uint32_t num_links = 0;
-        DG_HCCL_CHECK(HcclRankGraphGetLinks(
-            comm, layer, rank_idx, peer_rank_idx, &links, &num_links));
+        if (HcclRankGraphGetLinks(comm, layer, rank_idx, peer_rank_idx, &links, &num_links) != HCCL_SUCCESS)
+            return false;
 
         for (uint32_t link_idx = 0; link_idx < num_links; ++link_idx) {
             const auto& link = links[link_idx];
             if (link.linkAttr.linkProtocol != COMM_PROTOCOL_UB_MEM)
                 continue;
 
-            HcclChannelDesc descriptor;
             DG_HCCL_CHECK(HcclChannelDescInit(&descriptor, 1));
             descriptor.remoteRank = peer_rank_idx;
             descriptor.channelProtocol = link.linkAttr.linkProtocol;
@@ -229,12 +253,22 @@ private:
             descriptor.notifyNum = 3;
             descriptor.memHandles = memory_handle;
             descriptor.memHandleNum = 1;
-            return descriptor;
+            return true;
         }
+        return false;
+    }
 
-        DJ_HOST_ASSERT(false, "No UBMEM link from rank {} to peer {} on layer {} ({} links)",
-                       rank_idx, peer_rank_idx, layer, num_links);
-        return {};
+    static HcclChannelDesc make_peer_descriptor(
+        HcclComm comm,
+        uint32_t layer,
+        uint32_t rank_idx,
+        uint32_t peer_rank_idx,
+        HcclMemHandle* memory_handle) {
+        HcclChannelDesc descriptor{};
+        const bool ok = try_make_peer_descriptor(comm, layer, rank_idx, peer_rank_idx, memory_handle, descriptor);
+        DJ_HOST_ASSERT(ok, "No UBMEM link from rank {} to peer {} on layer {}",
+                       rank_idx, peer_rank_idx, layer);
+        return descriptor;
     }
 };
 
