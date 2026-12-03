@@ -231,6 +231,16 @@ static void fp8_fp4_mega_moe(
     });
 }
 
+static std::tuple<torch::Tensor, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool> get_mega_moe_token_timer() {
+    auto& st = MegaMoETokenTimerState::instance();
+    if (not st.buffer.defined())
+        return {torch::empty({0}, torch::kInt64), 0, 0, 0, 0, 0, false};
+    const int64_t stride = static_cast<int64_t>(st.num_topk) + 2;
+    const int64_t num_words = 2 * static_cast<int64_t>(st.num_aivs) + static_cast<int64_t>(st.num_tokens) * stride * 2;
+    return {st.buffer.narrow(0, 0, num_words).to(torch::kCPU),
+            st.num_tokens, st.num_topk, st.num_shared_experts, st.num_aivs, st.rank_idx, st.is_low_latency};
+}
+
 static void register_apis(py::module_& m) {
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
     py::class_<SymmBuffer>(m, "SymmBuffer")
@@ -251,6 +261,7 @@ static void register_apis(py::module_& m) {
           py::arg("intermediate_hidden"), py::arg("num_shared_experts"), py::arg("recipe"),
           py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
           py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none());
+    m.def("get_mega_moe_token_timer", &get_mega_moe_token_timer);
 }
 
 } // namespace deep_gemm::mega_moe
