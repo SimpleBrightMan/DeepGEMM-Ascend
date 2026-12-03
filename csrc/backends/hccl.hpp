@@ -2,6 +2,8 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -129,8 +131,25 @@ private:
         uint32_t* layers = nullptr;
         uint32_t num_layers = 0;
         DG_HCCL_CHECK(HcclRankGraphGetLayers(comm, &layers, &num_layers));
-        DJ_HOST_ASSERT(num_layers > 1, "UBMEM requires network layer 1; got {} layers", num_layers);
-        const uint32_t layer = layers[1];
+        const char* env_layer = std::getenv("DG_HCCL_LAYER");
+        const uint32_t layer_idx = env_layer != nullptr ? static_cast<uint32_t>(std::stoul(env_layer)) : 1u;
+        DJ_HOST_ASSERT(num_layers > layer_idx,
+                       "UBMEM requested network layer {}; got {} layers", layer_idx, num_layers);
+        const uint32_t layer = layers[layer_idx];
+        if (rank_idx == 0) {
+            std::fprintf(stderr, "[DeepGEMM HCCL] num_layers=%u, selected layer_idx=%u (layer_id=%u)\n",
+                         num_layers, layer_idx, layer);
+            for (uint32_t i = 0; i < num_layers; ++i) {
+                CommLink* links = nullptr;
+                uint32_t num_links = 0;
+                if (HcclRankGraphGetLinks(comm, layers[i], 0, 1, &links, &num_links) == HCCL_SUCCESS) {
+                    std::fprintf(stderr, "  layer[%u]=%u (0->1): %u links, protocols:", i, layers[i], num_links);
+                    for (uint32_t k = 0; k < num_links; ++k)
+                        std::fprintf(stderr, " %d", static_cast<int>(links[k].linkAttr.linkProtocol));
+                    std::fprintf(stderr, "\n");
+                }
+            }
+        }
 
         std::vector<HcclChannelDesc> descriptors;
         descriptors.reserve(num_ranks - 1);
