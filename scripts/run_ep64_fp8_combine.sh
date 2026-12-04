@@ -139,28 +139,33 @@ import re, sys
 
 def parse(path):
     res = {}
-    pat = re.compile(r"tokens=\s*(\d+)\s*\|\s*RMSNorm=\d+\s*\|\s*([\d.]+)\s*us")
+    pat = re.compile(r"tokens=\s*(\d+)\s*\|\s*RMSNorm=\d+(?:\s*\|\s*routing=\w+)?\s*\|\s*([\d.]+)\s*us(?:\s*\(range\s*([\d.]+)\s*us\))?")
     with open(path) as f:
         for line in f:
             m = pat.search(line)
             if m:
-                res[int(m.group(1))] = float(m.group(2))
+                rng = float(m.group(3)) if m.group(3) is not None else None
+                res[int(m.group(1))] = (float(m.group(2)), rng)
     return res
 
 bf16 = parse(sys.argv[1])
 mxfp8 = parse(sys.argv[2])
 
-print("\n================ EP64 BF16 vs MXFP8 Combine Summary ================")
-print(f"{'BS':>6} | {'BF16 (us)':>10} | {'MXFP8 (us)':>10} | {'Diff (us)':>10} | {'Speedup':>16}")
-print("-" * 64)
+print("\n========================= EP64 BF16 vs MXFP8 Combine Summary =========================")
+print(f"{'BS':>6} | {'BF16 (us)':>10} | {'BF16 Range':>10} | {'MXFP8 (us)':>10} | {'MXFP8 Range':>11} | {'Diff (us)':>10} | {'Speedup':>16}")
+print("-" * 88)
 for bs in sorted(set(bf16) | set(mxfp8)):
-    b = bf16.get(bs)
-    m = mxfp8.get(bs)
-    if b is not None and m is not None:
+    b_val = bf16.get(bs)
+    m_val = mxfp8.get(bs)
+    if b_val is not None and m_val is not None:
+        b, br = b_val
+        m, mr = m_val
         diff = m - b
         pct = (b / m - 1.0) * 100.0
-        print(f"{bs:>6} | {b:>10.2f} | {m:>10.2f} | {diff:>+10.2f} | {b/m:>6.3f}x ({pct:+.1f}%)")
+        br_s = f"{br:8.2f}us" if br is not None else "N/A"
+        mr_s = f"{mr:9.2f}us" if mr is not None else "N/A"
+        print(f"{bs:>6} | {b:>10.2f} | {br_s:>10} | {m:>10.2f} | {mr_s:>11} | {diff:>+10.2f} | {b/m:>6.3f}x ({pct:+.1f}%)")
     else:
-        print(f"{bs:>6} | {str(b):>10} | {str(m):>10} | {'N/A':>10} | {'N/A':>16}")
-print("====================================================================\n")
+        print(f"{bs:>6} | {str(b_val):>10} | {'N/A':>10} | {str(m_val):>10} | {'N/A':>11} | {'N/A':>10} | {'N/A':>16}")
+print("======================================================================================\n")
 PYEOF

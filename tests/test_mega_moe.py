@@ -315,13 +315,14 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None):
     dist.all_gather(rank_stats, local_stats, group=buffer.group)
     rank_stats = torch.stack(rank_stats).cpu()
     fused_us, baseline_us = rank_stats[:, :2].amax(dim=0).tolist()
+    fused_range_us = fused_us - rank_stats[:, 0].amin().item()
     averages = rank_stats.mean(dim=0).tolist()
     # Latency is the slowest rank; throughput uses mean work/bytes per rank over that time
     speedup = f'{baseline_us / fused_us:.3f}x' if baseline_us else 'N/A'
     on_us = rank_stats[:, 5].amax().item()
     rms_prefix = 'OFF ' if case.rms_weight is not None else ''
     rms_perf = f' | ON {on_us:.2f} us | ON/OFF {100 * (on_us / fused_us - 1):+.2f}%' if case.rms_weight is not None else ''
-    return (f'{rms_prefix}{fused_us:8.2f} us | speedup {speedup:>6} | {averages[2] / fused_us / 1e6:5.1f} TFLOPS/rank | '
+    return (f'{rms_prefix}{fused_us:8.2f} us (range {fused_range_us:6.2f} us) | speedup {speedup:>6} | {averages[2] / fused_us / 1e6:5.1f} TFLOPS/rank | '
             f'HBM {averages[3] / fused_us / 1e3:6.1f} GB/s/rank | '
             f'Comm {averages[4] / fused_us / 1e3:5.1f} GB/s/rank{rms_perf}')
 
