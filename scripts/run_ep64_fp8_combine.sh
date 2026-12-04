@@ -2,6 +2,7 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CONTAINER_NAME="${CONTAINER_NAME:-deepep_test}"
 CANN_ENV="${CANN_ENV:-/usr/local/Ascend/cann-9.3.0.P257/set_env.sh}"
 PY_BIN="${PY_BIN:-/usr/local/python3.12.13/bin/python}"
 LOG_DIR="${LOG_DIR:-${REPO_DIR}/ep64_logs}"
@@ -100,16 +101,21 @@ if [ "${1:-}" = "--worker" ]; then
     exit 0
 fi
 
-# ================== Master Launcher ==================
+# ================== Master Launcher (run on host, exec inside deepep_test) ==================
 RUN_TS=$(date +%Y%m%d_%H%M%S)
 mkdir -p "${LOG_DIR}"
-echo "Launching EP64 BF16 vs MXFP8 (${#NODES[@]} nodes, BS=${BS_LIST}, routing=${ROUTING})..."
+echo "Launching EP64 BF16 vs MXFP8 (${#NODES[@]} nodes, container=${CONTAINER_NAME}, BS=${BS_LIST}, routing=${ROUTING})..."
 
 PIDS=()
 for i in "${!NODES[@]}"; do
     ip="${NODES[$i]}"
-    cmd="HIDDEN='${HIDDEN}' INTERMEDIATE='${INTERMEDIATE}' NUM_EXPERTS='${NUM_EXPERTS}' NUM_TOPK='${NUM_TOPK}' NUM_SHARED='${NUM_SHARED}' BS_LIST='${BS_LIST}' ROUTING='${ROUTING}' BASE_PORT='${BASE_PORT}' DG_HCCL_LAYER='${DG_HCCL_LAYER}' CANN_ENV='${CANN_ENV}' PY_BIN='${PY_BIN}' LOG_DIR='${LOG_DIR}' bash '${REPO_DIR}/scripts/run_ep64_fp8_combine.sh' --worker ${i} ${RUN_TS}"
-    ssh -o StrictHostKeyChecking=no "${ip}" "${cmd}" &
+    inner_cmd="HIDDEN='${HIDDEN}' INTERMEDIATE='${INTERMEDIATE}' NUM_EXPERTS='${NUM_EXPERTS}' NUM_TOPK='${NUM_TOPK}' NUM_SHARED='${NUM_SHARED}' BS_LIST='${BS_LIST}' ROUTING='${ROUTING}' BASE_PORT='${BASE_PORT}' DG_HCCL_LAYER='${DG_HCCL_LAYER}' CANN_ENV='${CANN_ENV}' PY_BIN='${PY_BIN}' LOG_DIR='${LOG_DIR}' bash '${REPO_DIR}/scripts/run_ep64_fp8_combine.sh' --worker ${i} ${RUN_TS}"
+    if [ -n "${CONTAINER_NAME}" ]; then
+        remote_cmd="docker exec ${CONTAINER_NAME} bash -lc \"${inner_cmd}\""
+    else
+        remote_cmd="${inner_cmd}"
+    fi
+    ssh -o StrictHostKeyChecking=no "${ip}" "${remote_cmd}" &
     PIDS+=($!)
 done
 
@@ -124,7 +130,11 @@ if [ "${FAILED}" -ne 0 ]; then
 fi
 
 # ================== Summary Table ==================
-"${PY_BIN}" - "${LOG_DIR}/ep64_bf16_${ROUTING}_node0_${RUN_TS}.log" "${LOG_DIR}/ep64_mxfp8_${ROUTING}_node0_${RUN_TS}.log" << 'PYEOF'
+SUMMARY_PY="python3"
+if [ -x "${PY_BIN}" ]; then
+    SUMMARY_PY="${PY_BIN}"
+fi
+"${SUMMARY_PY}" - "${LOG_DIR}/ep64_bf16_${ROUTING}_node0_${RUN_TS}.log" "${LOG_DIR}/ep64_mxfp8_${ROUTING}_node0_${RUN_TS}.log" << 'PYEOF'
 import re, sys
 
 def parse(path):
