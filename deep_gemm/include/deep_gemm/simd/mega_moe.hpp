@@ -224,14 +224,16 @@ __simd_vf__ inline void vf_combine_reduce(__ubuf__ bfloat16_t* inputs, __ubuf__ 
 
 // Quantize one BF16 row [kHidden] in-place into packed MXFP8: [FP8_E4M3FN: kHidden B][UE8M0 scale: kHidden/32 B]
 // Matches ops-transformer MegaMoE combine_quant_mode=4 (MXFP8 E4M3, group size = 32, E8M0 scale).
+// Processes 128 BF16 elements per iteration via 256B asc_loadalign + asc_intlv for 2x ILP.
 template <uint32_t kHidden>
 __simd_vf__ inline void vf_bf16_to_mxfp8(__ubuf__ bfloat16_t* buf, __ubuf__ uint8_t* sf_tmp) {
-    static_assert(kHidden % MX_SF_DIVISOR == 0, "MXFP8 combine requires kHidden divisible by 64");
-    constexpr uint32_t kScaleGroupSize = MX_SF_DIVISOR / 2;
-    const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
+    static_assert(kHidden % (2 * MX_SF_DIVISOR) == 0, "MXFP8 combine requires kHidden divisible by 128");
+    constexpr uint32_t kScaleGroupSize = MX_SF_DIVISOR / 2;  // 32
     const auto group_mask_b32 = asc_create_mask_b32(PAT_VL32);
     const auto pair_mask_b32 = asc_create_mask_b32(PAT_VL64);
     const auto high_group_mask_b32 = asc_not(group_mask_b32, pair_mask_b32);
+    vector_bfloat16_t zero_bf16;
+    asc_duplicate_scalar(zero_bf16, 0);
     vector_int32_t arange_b32;
     vector_uint32_t high_group_idx;
     asc_arange(arange_b32, 0);
@@ -240,44 +242,50 @@ __simd_vf__ inline void vf_bf16_to_mxfp8(__ubuf__ bfloat16_t* buf, __ubuf__ uint
     asc_duplicate_scalar(exponent_mask, 0x7f800000u);
     asc_duplicate_scalar(inv_scale_bias, 0x7f000000u);  // (2 * 127) << 23
 
+    auto src_ptr = buf;
     auto out_fp8 = reinterpret_cast<__ubuf__ uint8_t*>(buf);
-    for (uint32_t ch = 0; ch < kHidden; ch += MX_SF_DIVISOR) {
-        vector_float val;
-        asc_loadalign_unpack(reinterpret_cast<vector_bfloat16_t&>(val), buf + ch);
-        asc_bfloat162float(val, reinterpret_cast<vector_bfloat16_t&>(val), mask_b16, ASC_POSITION_EVEN);
+    auto sf_out = reinterpret_cast<__ubuf__ int16_t*>(sf_tmp);
+    for (uint32_t ch = 0; ch < kHidden; ch += 2 * MX_SF_DIVISOR) {
+        vector_bfloat16_t bf16_vec;
+        asc_loadalign_postupdate(bf16_vec, src_ptr, 2 * MX_SF_DIVISOR);
+        vector_float val[2];
+        asc_intlv(reinterpret_cast<vector_bfloat16_t&>(val[0]),
+                  reinterpret_cast<vector_bfloat16_t&>(val[1]), zero_bf16, bf16_vec);
 
-        vector_uint32_t bits0, bits1;
-        asc_abs(reinterpret_cast<vector_float&>(bits0), val, pair_mask_b32);
-        asc_reduce_max(bits1, bits0, high_group_mask_b32);
-        asc_reduce_max(bits0, bits0, group_mask_b32);
-        asc_duplicate(bits0, bits0, pair_mask_b32);
-        asc_duplicate(bits1, bits1, pair_mask_b32);
-        asc_select(bits0, bits0, bits1, group_mask_b32);
+        #pragma unroll
+        for (uint32_t p = 0; p < 2; ++ p) {
+            vector_uint32_t bits0, bits1;
+            asc_abs(reinterpret_cast<vector_float&>(bits0), val[p], pair_mask_b32);
+            asc_reduce_max(bits1, bits0, high_group_mask_b32);
+            asc_reduce_max(bits0, bits0, group_mask_b32);
+            asc_duplicate(bits0, bits0, pair_mask_b32);
+            asc_duplicate(bits1, bits1, pair_mask_b32);
+            asc_select(bits0, bits0, bits1, group_mask_b32);
 
-        // Round max(amax, 1e-4) / 448 up to power-of-two E8M0 scale
-        asc_max_scalar(bits0, bits0, 0x38d1b717u, pair_mask_b32);
-        asc_add_scalar(bits0, bits0, 0x001fffffu, pair_mask_b32);
-        asc_and(bits0, bits0, exponent_mask, pair_mask_b32);
-        asc_add_scalar(reinterpret_cast<vector_int32_t&>(bits0),
-                       reinterpret_cast<vector_int32_t&>(bits0), -0x04000000, pair_mask_b32);
-        asc_min_scalar(bits0, bits0, 0x7f000000u, pair_mask_b32);
+            // Round max(amax, 1e-4) / 448 up to power-of-two E8M0 scale
+            asc_max_scalar(bits0, bits0, 0x38d1b717u, pair_mask_b32);
+            asc_add_scalar(bits0, bits0, 0x001fffffu, pair_mask_b32);
+            asc_and(bits0, bits0, exponent_mask, pair_mask_b32);
+            asc_add_scalar(reinterpret_cast<vector_int32_t&>(bits0),
+                           reinterpret_cast<vector_int32_t&>(bits0), -0x04000000, pair_mask_b32);
+            asc_min_scalar(bits0, bits0, 0x7f000000u, pair_mask_b32);
 
-        vector_uint32_t inv_scale_bits;
-        asc_sub(inv_scale_bits, inv_scale_bias, bits0, pair_mask_b32);
-        asc_mul(val, val, reinterpret_cast<vector_float&>(inv_scale_bits), pair_mask_b32);
+            vector_uint32_t inv_scale_bits;
+            asc_sub(inv_scale_bits, inv_scale_bias, bits0, pair_mask_b32);
+            asc_mul(val[p], val[p], reinterpret_cast<vector_float&>(inv_scale_bits), pair_mask_b32);
 
-        vector_fp8_e4m3fn_t val_fp8;
-        asc_float2e4m3_rn_sat(val_fp8, val, pair_mask_b32, ASC_DISPERSE_FIRST_QUARTER);
-        asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ uint32_t*>(out_fp8 + ch),
-                                    reinterpret_cast<vector_uint32_t&>(val_fp8), pair_mask_b32);
+            vector_fp8_e4m3fn_t val_fp8;
+            asc_float2e4m3_rn_sat(val_fp8, val[p], pair_mask_b32, ASC_DISPERSE_FIRST_QUARTER);
+            asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ uint32_t*>(out_fp8 + ch + p * MX_SF_DIVISOR),
+                                        reinterpret_cast<vector_uint32_t&>(val_fp8), pair_mask_b32);
 
-        asc_shiftright_scalar(bits0, bits0, 23, pair_mask_b32);
-        asc_gather(bits1, bits0, high_group_idx);
-        vector_uint8_t packed_sf, unused_sf;
-        asc_intlv(packed_sf, unused_sf, reinterpret_cast<vector_uint8_t&>(bits0),
-                  reinterpret_cast<vector_uint8_t&>(bits1));
-        asc_storealign_1st(reinterpret_cast<__ubuf__ int16_t*>(sf_tmp),
-                           reinterpret_cast<vector_int16_t&>(packed_sf), ch / MX_SF_DIVISOR);
+            asc_shiftright_scalar(bits0, bits0, 23, pair_mask_b32);
+            asc_gather(bits1, bits0, high_group_idx);
+            vector_uint8_t packed_sf, unused_sf;
+            asc_intlv(packed_sf, unused_sf, reinterpret_cast<vector_uint8_t&>(bits0),
+                      reinterpret_cast<vector_uint8_t&>(bits1));
+            asc_storealign_1st(sf_out, reinterpret_cast<vector_int16_t&>(packed_sf), ch / MX_SF_DIVISOR + p);
+        }
     }
 
     // Append UE8M0 scales right after FP8 payload (buffer has kHidden spare bytes)
@@ -292,12 +300,12 @@ __simd_vf__ inline void vf_bf16_to_mxfp8(__ubuf__ bfloat16_t* buf, __ubuf__ uint
 }
 
 // Dequantize routed MXFP8 inputs (+ optional BF16 shared expert) and accumulate in FP32.
-// Matches ops-transformer arch35 AccumulateMxFp8VF (asc_loadalign_unpack4 + asc_e4m32float + asc_gather),
-// iterating backwards over channels with row-0 scales backed up to row0_sf_tmp so in-place output==inputs is hazard-free.
+// Matches ops-transformer arch35 AccumulateMxFp8VF: outer loop over routed inputs, decoding each
+// 64-scale batch (2048 elements) ONCE and reusing across 32 vector iterations into fp32_accum.
 template <bool kRMSNorm, bool kHasSharedExperts, uint32_t kHidden, typename rmsnorm_type>
 __simd_vf__ inline void vf_combine_reduce_mxfp8(__ubuf__ bfloat16_t* inputs, __ubuf__ rmsnorm_type* output,
                                                 uint32_t num_inputs, __ubuf__ float* row_square_sum,
-                                                __ubuf__ uint8_t* row0_sf_tmp) {
+                                                __ubuf__ float* fp32_accum) {
     static_assert(kHidden % MX_SF_DIVISOR == 0, "MXFP8 combine requires kHidden divisible by 64");
     constexpr uint32_t kScaleGroupSize = MX_SF_DIVISOR / 2;  // 32
     constexpr uint32_t kNumScales = kHidden / kScaleGroupSize;
@@ -305,21 +313,9 @@ __simd_vf__ inline void vf_combine_reduce_mxfp8(__ubuf__ bfloat16_t* inputs, __u
     constexpr uint32_t kScaleBatches = ceil_div(kNumScales, kScalesPerVec);
     constexpr uint32_t kElemsPerBatch = kScalesPerVec * kScaleGroupSize;  // 2048
 
-    const auto mask_b8 = asc_create_mask_b8(PAT_ALL);
     const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
     const auto mask_b32 = asc_create_mask_b32(PAT_VL64);
     const uint32_t num_routed = kHasSharedExperts ? num_inputs - 1 : num_inputs;
-
-    // Back up row-0 UE8M0 scales before backwards in-place writes overwrite [kHidden .. kHidden + kNumScales)
-    if (num_routed > 0) {
-        auto row0_sf_src = reinterpret_cast<__ubuf__ uint8_t*>(inputs) + kHidden;
-        for (uint32_t off = 0; off < kNumScales; off += sizeof(vector_uint8_t)) {
-            vector_uint8_t sf_vec;
-            asc_loadalign(sf_vec, row0_sf_src + off);
-            asc_storealign(row0_sf_tmp + off, sf_vec, mask_b8);
-        }
-        asc_mem_bar(VST_VLD);
-    }
 
     // group_idx: [0..0 (x32), 1..1 (x32)]
     vector_int32_t arange_b32;
@@ -327,61 +323,79 @@ __simd_vf__ inline void vf_combine_reduce_mxfp8(__ubuf__ bfloat16_t* inputs, __u
     asc_arange(arange_b32, 0);
     asc_shiftright_scalar(group_idx, reinterpret_cast<vector_uint32_t&>(arange_b32), int16_t{5}, mask_b32);
 
+    // Pass 1: dequantize each routed MXFP8 row into fp32_accum (1 scale decode per 2048 elements)
+    for (uint32_t input_idx = 0; input_idx < num_routed; ++ input_idx) {
+        auto row_bytes = reinterpret_cast<__ubuf__ uint8_t*>(inputs + input_idx * kHidden);
+        auto fp8_ptr = reinterpret_cast<__ubuf__ fp8_e4m3fn_t*>(row_bytes);
+        auto sf_base = row_bytes + kHidden;
+        auto acc_ptr = fp32_accum;
+        const bool is_first = (input_idx == 0);
+
+        for (uint32_t b = 0; b < kScaleBatches; ++ b) {
+            const uint32_t ch_begin = b * kElemsPerBatch;
+            const uint32_t ch_end = ch_begin + kElemsPerBatch < kHidden ? ch_begin + kElemsPerBatch : kHidden;
+            const uint32_t num_vecs = (ch_end - ch_begin) / MX_SF_DIVISOR;
+
+            // Decode 64 UE8M0 scales ONCE for all num_vecs (up to 32) iterations
+            vector_uint8_t raw_sf;
+            vector_uint32_t sf_bits;
+            vector_bool nan_mask;
+            asc_loadalign_unpack4(raw_sf, sf_base + b * kScalesPerVec);
+            asc_shiftleft_scalar(sf_bits, reinterpret_cast<vector_uint32_t&>(raw_sf), int16_t{23}, mask_b32);
+            asc_eq_scalar(nan_mask, sf_bits, uint32_t{0x7f800000u}, mask_b32);
+            asc_duplicate_scalar_merge(sf_bits, uint32_t{0x7fc00000u}, nan_mask);
+
+            for (uint32_t v = 0; v < num_vecs; ++ v) {
+                vector_uint32_t scale_idx;
+                vector_float sc, val;
+                vector_fp8_e4m3fn_t fp8_vec;
+                asc_add_scalar(scale_idx, group_idx, v * 2u, mask_b32);
+                asc_gather(reinterpret_cast<vector_uint32_t&>(sc), sf_bits, scale_idx);
+                asc_loadalign_unpack4_postupdate(fp8_vec, fp8_ptr, MX_SF_DIVISOR);
+                asc_e4m32float(val, fp8_vec, mask_b32, ASC_DISPERSE_FIRST_QUARTER);
+                asc_mul(val, val, sc, mask_b32);
+                if (!is_first) {
+                    vector_float acc;
+                    asc_loadalign(acc, acc_ptr);
+                    asc_add(val, acc, val, mask_b32);
+                }
+                asc_storealign_postupdate(acc_ptr, val, MX_SF_DIVISOR, mask_b32);
+            }
+        }
+        asc_mem_bar(VST_VLD);
+    }
+
+    // Pass 2: add optional BF16 shared expert and write output
     vector_float square_sum;
     if constexpr (kRMSNorm)
         asc_duplicate_scalar(square_sum, 0.0f);
 
-    for (int32_t b = static_cast<int32_t>(kScaleBatches) - 1; b >= 0; -- b) {
-        const uint32_t ch_begin = static_cast<uint32_t>(b) * kElemsPerBatch;
-        const uint32_t ch_end = ch_begin + kElemsPerBatch < kHidden ? ch_begin + kElemsPerBatch : kHidden;
-        const uint32_t sf_batch_off = static_cast<uint32_t>(b) * kScalesPerVec;
-        for (int32_t ch_i = static_cast<int32_t>(ch_end) - static_cast<int32_t>(MX_SF_DIVISOR);
-             ch_i >= static_cast<int32_t>(ch_begin); ch_i -= static_cast<int32_t>(MX_SF_DIVISOR)) {
-            const uint32_t ch = static_cast<uint32_t>(ch_i);
-            const uint32_t sf_off_in_batch = (ch - ch_begin) / kScaleGroupSize;
-            vector_uint32_t scale_idx;
-            asc_add_scalar(scale_idx, group_idx, sf_off_in_batch, mask_b32);
-
-            vector_float sum;
+    for (uint32_t ch = 0; ch < kHidden; ch += MX_SF_DIVISOR) {
+        vector_float sum;
+        if (num_routed > 0) {
+            asc_loadalign(sum, fp32_accum + ch);
+        } else {
             asc_duplicate_scalar(sum, 0.0f);
-            for (uint32_t input_idx = 0; input_idx < num_routed; ++ input_idx) {
-                auto row_bytes = reinterpret_cast<__ubuf__ uint8_t*>(inputs + input_idx * kHidden);
-                auto sf_ptr = (input_idx == 0 ? row0_sf_tmp : (row_bytes + kHidden)) + sf_batch_off;
-                vector_fp8_e4m3fn_t fp8_vec;
-                vector_uint8_t raw_sf;
-                vector_uint32_t sf_bits;
-                vector_bool nan_mask;
-                vector_float val, sc;
-                asc_loadalign_unpack4(fp8_vec, reinterpret_cast<__ubuf__ fp8_e4m3fn_t*>(row_bytes + ch));
-                asc_e4m32float(val, fp8_vec, mask_b32, ASC_DISPERSE_FIRST_QUARTER);
-                asc_loadalign_unpack4(raw_sf, sf_ptr);
-                asc_shiftleft_scalar(sf_bits, reinterpret_cast<vector_uint32_t&>(raw_sf), int16_t{23}, mask_b32);
-                asc_eq_scalar(nan_mask, sf_bits, uint32_t{0x7f800000u}, mask_b32);
-                asc_duplicate_scalar_merge(sf_bits, uint32_t{0x7fc00000u}, nan_mask);
-                asc_gather(reinterpret_cast<vector_uint32_t&>(sc), sf_bits, scale_idx);
-                asc_mul(val, val, sc, mask_b32);
-                asc_add(sum, sum, val, mask_b32);
-            }
-            if constexpr (kHasSharedExperts) {
-                vector_float shared_val;
-                asc_loadalign_unpack(reinterpret_cast<vector_bfloat16_t&>(shared_val), inputs + num_routed * kHidden + ch);
-                asc_bfloat162float(shared_val, reinterpret_cast<vector_bfloat16_t&>(shared_val), mask_b16, ASC_POSITION_EVEN);
-                asc_add(sum, sum, shared_val, mask_b32);
-            }
+        }
+        if constexpr (kHasSharedExperts) {
+            vector_float shared_val;
+            asc_loadalign_unpack(reinterpret_cast<vector_bfloat16_t&>(shared_val), inputs + num_routed * kHidden + ch);
+            asc_bfloat162float(shared_val, reinterpret_cast<vector_bfloat16_t&>(shared_val), mask_b16, ASC_POSITION_EVEN);
+            asc_add(sum, sum, shared_val, mask_b32);
+        }
 
-            if constexpr (std::is_same_v<rmsnorm_type, bfloat16_t>) {
-                vector_bfloat16_t out_bf16;
-                asc_float2bfloat16_rn(out_bf16, sum, mask_b32, ASC_POSITION_EVEN);
-                asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output + ch), reinterpret_cast<vector_float&>(out_bf16), mask_b32);
-                if constexpr (kRMSNorm)
-                    asc_bfloat162float(sum, out_bf16, mask_b16, ASC_POSITION_EVEN);
-            } else {
-                asc_storealign(output + ch, sum, mask_b32);
-            }
-            if constexpr (kRMSNorm) {
-                asc_mul(sum, sum, sum, mask_b32);
-                asc_add(square_sum, square_sum, sum, mask_b32);
-            }
+        if constexpr (std::is_same_v<rmsnorm_type, bfloat16_t>) {
+            vector_bfloat16_t out_bf16;
+            asc_float2bfloat16_rn(out_bf16, sum, mask_b32, ASC_POSITION_EVEN);
+            asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output + ch), reinterpret_cast<vector_float&>(out_bf16), mask_b32);
+            if constexpr (kRMSNorm)
+                asc_bfloat162float(sum, out_bf16, mask_b16, ASC_POSITION_EVEN);
+        } else {
+            asc_storealign(output + ch, sum, mask_b32);
+        }
+        if constexpr (kRMSNorm) {
+            asc_mul(sum, sum, sum, mask_b32);
+            asc_add(square_sum, square_sum, sum, mask_b32);
         }
     }
     if constexpr (kRMSNorm)

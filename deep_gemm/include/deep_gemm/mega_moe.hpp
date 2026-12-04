@@ -137,8 +137,8 @@ __aicore__ constexpr auto make_reduce_buffer(uint32_t addr = 0, uint32_t end_add
 
 template <const auto& kWorkspace, typename rmsnorm_type, bool kFP8Combine = false>
 __aicore__ constexpr uint32_t final_reduce_stages() {
-    constexpr uint32_t kRow0SFBytes = kFP8Combine ? aligned(kWorkspace.config.hidden / (MX_SF_DIVISOR / 2), sizeof(vector_uint8_t)) : 0;
-    constexpr uint32_t kEnd = UBSizeBytes - kDataBlockBytes - kRow0SFBytes;
+    constexpr uint32_t kFP32AccumBytes = kFP8Combine ? kWorkspace.config.hidden * sizeof(float) : 0;
+    constexpr uint32_t kEnd = UBSizeBytes - kDataBlockBytes - kFP32AccumBytes;
     constexpr uint32_t kFit = kEnd / make_reduce_buffer<kWorkspace, false, rmsnorm_type, true>(0, kEnd).size_per_stage();
     return kFit < kMaxReduceStages ? kFit : kMaxReduceStages;
 }
@@ -182,10 +182,10 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                 wait<PIPE_MTE3, PIPE_V>(kOutputRowEmpty);
         }
         if constexpr (kFP8Combine) {
-            constexpr uint32_t kRow0SFBytes = aligned(kConfig.hidden / (MX_SF_DIVISOR / 2), sizeof(vector_uint8_t));
-            constexpr ub_ptr<uint8_t> ub_row0_sf_tmp(1, kRow0SFBytes, UBSizeBytes - kDataBlockBytes - kRow0SFBytes);
+            constexpr uint32_t kFP32AccumBytes = kConfig.hidden * sizeof(float);
+            constexpr ub_ptr<float> ub_fp32_accum(1, kConfig.hidden, UBSizeBytes - kDataBlockBytes - kFP32AccumBytes);
             vf_combine_reduce_mxfp8<kRMSNorm, kHasSharedExperts, kConfig.hidden>(
-                ub_inputs, ub_output, num_inputs, ub_square_sum.ptr(), ub_row0_sf_tmp.ptr());
+                ub_inputs, ub_output, num_inputs, ub_square_sum.ptr(), ub_fp32_accum.ptr());
         } else {
             vf_combine_reduce<kRMSNorm>(ub_inputs, ub_output, num_inputs, num_channels, ub_square_sum.ptr(), channel_base == 0);
         }
@@ -369,8 +369,8 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
         wait<PIPE_V, PIPE_MTE2>(kEarlyReduceReadsDone);
     }
 
-    constexpr uint32_t kRow0SFBytes = kFP8Combine ? aligned(kConfig.hidden / (MX_SF_DIVISOR / 2), sizeof(vector_uint8_t)) : 0;
-    constexpr uint32_t kEnd = UBSizeBytes - (kLowLatency and not kRMSNorm ? kDataBlockBytes + kRow0SFBytes : 0);
+    constexpr uint32_t kFP32AccumBytes = kFP8Combine ? kConfig.hidden * sizeof(float) : 0;
+    constexpr uint32_t kEnd = UBSizeBytes - (kLowLatency and not kRMSNorm ? kDataBlockBytes + kFP32AccumBytes : 0);
     constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type, true>(0, kEnd);
     static_assert(ub_reduce_inputs.shape_n > 0, "Combine UB overflow");
     if constexpr (kRMSNorm) {
