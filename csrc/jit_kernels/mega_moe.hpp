@@ -1,5 +1,8 @@
 #pragma once
 
+#include <cstdlib>
+#include <string_view>
+
 #include <torch/types.h>
 
 #include <deep_gemm/layout/mega_moe.hpp>
@@ -39,11 +42,16 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
         is_low_latency = num_local_experts <= mega_moe::layout::kNumCompletionMBlocks and
                          num_expected_m_blocks <= mega_moe::layout::kNumCompletionMBlocks;
     }
+    const char* fp8_combine_env = std::getenv("DG_LL_FP8_COMBINE");
+    const bool fp8_combine = is_low_latency and (args.rms_weight == nullptr) and
+                             fp8_combine_env != nullptr and
+                             !std::string_view(fp8_combine_env).empty() and
+                             std::string_view(fp8_combine_env) != "0";
     const auto code = std::format(R"(
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 
 )",
@@ -51,7 +59,7 @@ static void __instantiate() {{
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
-        args.rms_weight != nullptr);
+        args.rms_weight != nullptr, fp8_combine);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_moe", code);
         return;
