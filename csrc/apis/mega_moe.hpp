@@ -242,6 +242,9 @@ static void register_apis(py::module_& m) {
           py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"), py::arg("num_topk"),
           py::arg("hidden"), py::arg("intermediate_hidden"), py::arg("mma_type"), py::arg("activation"),
           py::arg("num_shared_experts") = 0);
+    m.def("set_mega_moe_timer_v2_buffer", &deep_gemm::set_mega_moe_timer_v2_buffer,
+          py::arg("buf") = py::none());
+    m.def("get_mega_moe_timer_v2_buffer_size", &deep_gemm::get_mega_moe_timer_v2_buffer_size);
     m.def("fp8_fp4_mega_moe", &fp8_fp4_mega_moe,
           py::arg("y"), py::arg("l1_weights_tuple"), py::arg("l2_weights_tuple"),
           py::arg("shared_l1_weights_tuple_opt"), py::arg("shared_l2_weights_tuple_opt"),

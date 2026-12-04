@@ -6,10 +6,29 @@
 #include <torch/types.h>
 
 #include <deep_gemm/layout/mega_moe.hpp>
+#include <deep_gemm/timer/mega_moe_timer_v2.hpp>
 
 #include "../jit/jit.hpp"
 
 namespace deep_gemm {
+
+inline std::optional<torch::Tensor>& mega_moe_timer_v2_buffer() {
+    static std::optional<torch::Tensor> buf = std::nullopt;
+    return buf;
+}
+
+static void set_mega_moe_timer_v2_buffer(const std::optional<torch::Tensor>& buf) {
+    if (buf.has_value()) {
+        DJ_HOST_ASSERT(buf->scalar_type() == torch::kInt64 and buf->is_contiguous());
+        DJ_HOST_ASSERT(buf->numel() >= static_cast<int64_t>(mega_moe::timer_v2::kTotalBufferInt64));
+        DJ_HOST_ASSERT(buf->device().type() == c10::DeviceType::PrivateUse1);
+    }
+    mega_moe_timer_v2_buffer() = buf;
+}
+
+static int64_t get_mega_moe_timer_v2_buffer_size() {
+    return static_cast<int64_t>(mega_moe::timer_v2::kTotalBufferInt64);
+}
 
 struct MegaMoEArgs {
     const mega_moe::layout::Workspace& workspace;
@@ -47,11 +66,14 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
                              fp8_combine_env != nullptr and
                              !std::string_view(fp8_combine_env).empty() and
                              std::string_view(fp8_combine_env) != "0";
+    const auto& timer_buf_opt = mega_moe_timer_v2_buffer();
+    const bool enable_timer = timer_buf_opt.has_value();
+    int64_t* timer_ptr = enable_timer ? timer_buf_opt->data_ptr<int64_t>() : nullptr;
     const auto code = std::format(R"(
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 
 )",
@@ -59,7 +81,7 @@ static void __instantiate() {{
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
-        args.rms_weight != nullptr, fp8_combine);
+        args.rms_weight != nullptr, fp8_combine, enable_timer);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_moe", code);
         return;
@@ -69,7 +91,7 @@ static void __instantiate() {{
     const auto stream = get_current_npu_stream();
     jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
                 args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,
-                args.sym_buffer, args.rms_weight, args.rms_eps);
+                args.sym_buffer, args.rms_weight, args.rms_eps, timer_ptr);
 }
 
 } // namespace deep_gemm
