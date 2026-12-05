@@ -244,6 +244,25 @@ static void fp8_fp4_mega_moe(
 }
 
 static void register_apis(py::module_& m) {
+    m.def("_bench_aiv1_mxfp8_quant", [](const torch::Tensor& x, const torch::Tensor& out, bool grouped,
+                                       bool swap_rows, bool both_lanes, bool copy_only) {
+        constexpr uint32_t hidden = 5120;
+        TORCH_CHECK(x.device().type() == c10::DeviceType::PrivateUse1 && x.device() == out.device());
+        TORCH_CHECK(x.scalar_type() == torch::kBFloat16 && x.is_contiguous() && x.dim() == 2 && x.size(1) == hidden);
+        TORCH_CHECK(x.size(0) > 0 && x.size(0) <= INT32_MAX && !x.is_alias_of(out));
+        TORCH_CHECK(out.scalar_type() == torch::kUInt8 && out.is_contiguous() && out.dim() == 2 && out.size(0) == x.size(0));
+        TORCH_CHECK(out.size(1) == 2 * hidden || out.size(1) == layout::combine_mxfp8_row_bytes(hidden));
+        const c10::DeviceGuard guard(x.device());
+        const auto code = std::format(R"(
+#include <deep_gemm/experimental/aiv1_mxfp8_quant.hpp>
+static void __instantiate() {{
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::aiv1_mxfp8_quant_bench<{}, {}, {}, {}>);
+}}
+)", grouped, swap_rows, both_lanes, copy_only);
+        const auto kernel = jit->compile("aiv1_mxfp8_quant_bench", code);
+        jit->launch(kernel, {.stream = get_current_npu_stream(), .num_blocks = kNumAICores},
+                    x.data_ptr(), out.data_ptr(), static_cast<uint32_t>(x.size(0)), static_cast<uint32_t>(out.size(1)));
+    });
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
     py::class_<SymmBuffer>(m, "SymmBuffer")
         .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),
