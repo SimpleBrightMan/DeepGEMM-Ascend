@@ -29,6 +29,7 @@ __aicore__ constexpr uint32_t combine_mxfp8_row_bytes(uint32_t hidden) {
 
 // Logical blocks keep the GM stride and task count independent of the MAD shape
 constexpr uint32_t BLOCK_M = 256, BLOCK_N = 256;
+constexpr uint32_t kProbeTokens = 256, kProbeBlockM = 128;
 constexpr uint32_t kNumCompletionMBlocks = 16;
 constexpr uint32_t kNumProgressShards = 4;
 constexpr uint8_t kMetadataPrefixesReady = 1, kMetadataComplete = 2;
@@ -72,6 +73,8 @@ struct Config {
     uint32_t num_topk;
     uint32_t hidden;
     uint32_t intermediate_hidden;
+    // Logical row pitch of this invocation. Allocations below cover both tile sizes.
+    uint32_t gmm_block_m = BLOCK_M;
 
     const uint32_t shared_intermediate_hidden = num_shared_experts * intermediate_hidden;
     const uint32_t num_input_sf_pairs = hidden / MX_SF_DIVISOR;
@@ -81,7 +84,9 @@ struct Config {
     const uint64_t num_src_indices = static_cast<uint64_t>(num_experts) * num_src_slots_per_expert;
     const uint32_t num_padded_shared_rows = aligned(num_max_tokens_per_rank, BLOCK_M);
 
-    const uint32_t num_max_shared_m_blocks = num_shared_experts > 0 ? ceil_div(num_max_tokens_per_rank, BLOCK_M) : 0;
+    // At capacity 256 the BS256/M128 specialization needs two shared progress slots.
+    const uint32_t num_max_shared_m_blocks = num_shared_experts > 0 ?
+        ceil_div(num_max_tokens_per_rank, BLOCK_M) + (num_max_tokens_per_rank == kProbeTokens) : 0;
     const uint64_t num_full_pool_rows = get_num_max_m_blocks() * BLOCK_M;
 
     // Size from the registered limit, not active T
@@ -106,7 +111,7 @@ struct Config {
 
     template <bool kLowLatency>
     constexpr __aicore__ __attribute__((always_inline)) uint32_t get_routed_m_blocks(uint32_t num_tokens) const {
-        return ceil_div(num_tokens, BLOCK_M);
+        return ceil_div(num_tokens, gmm_block_m);
     }
 
     constexpr __aicore__ uint32_t get_num_max_progress_blocks() const {
@@ -148,7 +153,7 @@ struct Config {
     }
 
     constexpr __aicore__ uint64_t get_ring_m_idx(uint32_t pool_block_idx, uint32_t m_idx_in_block = 0) const {
-        return static_cast<uint64_t>(get_ring_block_idx(pool_block_idx)) * BLOCK_M + m_idx_in_block;
+        return static_cast<uint64_t>(get_ring_block_idx(pool_block_idx)) * gmm_block_m + m_idx_in_block;
     }
 };
 

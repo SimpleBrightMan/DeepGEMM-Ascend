@@ -27,6 +27,16 @@ struct MegaMoEArgs {
     int64_t* timer;
 };
 
+static uint32_t ll_gmm_block_m(uint32_t num_tokens) {
+    namespace layout = mega_moe::layout;
+    if (num_tokens != layout::kProbeTokens)
+        return layout::BLOCK_M;
+    const char* setting = std::getenv("DG_LL_GMM_M");
+    const std::string_view value = setting == nullptr ? "128" : setting;
+    DJ_HOST_ASSERT(value == "128" or value == "256", "DG_LL_GMM_M must be 128 or 256");
+    return value == "128" ? layout::kProbeBlockM : layout::BLOCK_M;
+}
+
 static void launch_mega_moe(const MegaMoEArgs& args) {
     const auto& workspace = args.workspace;
     const auto& config = workspace.config;
@@ -73,7 +83,7 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::mega_moe::layout::CombineWireFormat::{}, {}{}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::mega_moe::layout::CombineWireFormat::{}, {}, {}, {}>);
 }}
 
 )",
@@ -81,7 +91,8 @@ static void __instantiate() {{
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
-        args.rms_weight != nullptr, combine_format, args.timer != nullptr, optimize_send ? ", true" : "");
+        args.rms_weight != nullptr, combine_format, args.timer != nullptr, optimize_send,
+        is_low_latency ? ll_gmm_block_m(args.num_tokens) : mega_moe::layout::BLOCK_M);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_moe", code);
         return;

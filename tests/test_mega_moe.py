@@ -301,6 +301,37 @@ def sync_before_forward(group):
         dist.all_reduce(torch.ones(1, device='npu', dtype=torch.float32), group=group)
 
 
+def check_gmm_m(case, *, compile_only=False):
+    """Compare both BS256 schedules on the same inputs, with MXFP8 combine."""
+    previous = os.environ.get('DG_LL_GMM_M')
+    results = []
+    try:
+        for m in ('256', '128'):
+            os.environ['DG_LL_GMM_M'] = m
+            if compile_only:
+                case.run_fused(low_latency=True)
+                continue
+            sync_before_forward(case.buffer.group)
+            output = torch.full_like(case.y, float('nan'))
+            case.run_fused(low_latency=True, out=output)
+            results.append(output.cpu())
+    finally:
+        if previous is None:
+            os.environ.pop('DG_LL_GMM_M', None)
+        else:
+            os.environ['DG_LL_GMM_M'] = previous
+    if compile_only:
+        return
+    ref, got = results
+    matches = torch.isfinite(got).all().item() and torch.equal(ref.view(torch.uint8), got.view(torch.uint8))
+    ok = torch.tensor([int(matches)], dtype=torch.int32, device=case.y.device)
+    dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=case.buffer.group)
+    if not ok.item():
+        raise RuntimeError('BS256 M128/M256 MXFP8 outputs are non-finite or differ bitwise')
+    if case.buffer.group.rank() == 0:
+        print('BS256 M128/M256 MXFP8 outputs match on all ranks', flush=True)
+
+
 def benchmark(case, skip_baseline_timing=False, low_latency=None, sample_csv=None):
     sync_before_forward(case.buffer.group)
     profile = partial(bench_msprof, kernel_names='mega_moe_impl', barrier_comm_profiling=True, backend='fast')
@@ -392,7 +423,10 @@ def test(local_rank, args):
             try:
                 for config in configs[local_rank::args.num_processes]:
                     prepare(config[3])
-                    case.run_fused(low_latency=args.low_latency)
+                    if args.check_gmm_m:
+                        check_gmm_m(case, compile_only=True)
+                    else:
+                        case.run_fused(low_latency=args.low_latency)
                     if timer is not None:
                         # Compile timer-on before any rank enters the collective kernel.
                         case.run_fused(low_latency=args.low_latency, timer=timer)
@@ -410,8 +444,12 @@ def test(local_rank, args):
                 config = (f'[{case_idx:>{case_width}}/{len(args.configs)}] H/I={hidden:4}/{intermediate_hidden:4} | E={num_experts:3} | '
                           f'topk={num_topk:2} | shared={shared} | tokens={num_tokens:5} | RMSNorm={args.rms_norm}{routing_tag}')
                 if local_rank == 0:
+                    if args.low_latency is True:
+                        config += f' | gmm_m={deep_gemm._C._mega_moe_ll_gmm_block_m(num_tokens)}'
                     print(f'{config} | ', end='', flush=True)
                 prepare(num_tokens)
+                if args.check_gmm_m:
+                    check_gmm_m(case)
                 if not args.skip_correctness:
                     sync_before_forward(group)
                     if case_idx == 1 and case.rms_weight is not None:
@@ -424,7 +462,7 @@ def test(local_rank, args):
                     dist_print(benchmark(case, args.skip_baseline_timing, low_latency=args.low_latency,
                                          sample_csv=sample_csv), once_in_node=True)
                 else:
-                    dist_print('SKIP' if args.skip_correctness else 'PASS', once_in_node=True)
+                    dist_print('SKIP' if args.skip_correctness and not args.check_gmm_m else 'PASS', once_in_node=True)
                 if timer is not None:
                     run_timed = partial(case.run_fused, low_latency=args.low_latency, timer=timer)
                     sync_before_forward(group)
@@ -481,10 +519,14 @@ if __name__ == '__main__':
                         help='warm up 10 timer-on forwards per case, then export the 11th to rank-local CSV and JSON')
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
+    parser.add_argument('--check-gmm-m', action='store_true', help='compare BS256 M128/M256 MXFP8 output bits before profiling')
     args = parser.parse_args()
     if args.output_tag and not all(c.isalnum() or c in '-_' for c in args.output_tag):
         parser.error('--output-tag accepts letters, digits, underscores and hyphens')
     args.low_latency = None if args.low_latency == 'auto' else args.low_latency == '1'
+    if args.check_gmm_m and (args.low_latency is not True or set(args.num_tokens) != {256} or
+                             os.getenv('DG_MEGA_MOE_LL_COMBINE', 'mxfp8') != 'mxfp8'):
+        parser.error('--check-gmm-m requires --num-tokens 256, --low-latency 1 and MXFP8 combine')
     if args.rms_norm and args.rms_eps is None:
         parser.error('--rms-eps is required when --rms-norm=1')
 

@@ -176,22 +176,24 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 
 #### 共享盘和 `deepep_test` 容器的 EP64 对照
 
-在 `141.61.54.180` 宿主机上进入共享 checkout。默认依次测 BF16 和优化 MXFP8，使用 Flash 配置、balanced 路由、BS64、BS256 和 BS1024。
+在 `141.61.54.180` 宿主机上进入共享 checkout。本实验默认测 BS256、Flash 配置、balanced 路由和 MXFP8。设置 `DG_LL_GMM_M=128|256` 选择 routed 和 shared GMM1/GMM2 的逻辑 M 块大小。默认 128 仅对实际 BS256 的低延迟调用生效，其他 BS 使用 256。两种 BS256 模式均关闭额外 GMM1 lookahead，combine 由 AIV1 对整行量化并发送。
 
 ```bash
 cd /mnt/share/t00953803/DeepGEMM-Ascend
-bash scripts/run_ep64_fp8_combine.sh
-# 另采每个 rank 的 Timer v6 流水
-ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
-# 复用共享盘上已编译的 _C 并采集流水
-SKIP_BUILD=1 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
+# 同输入对照 M256/M128 的最终输出，采集 M128 流水
+BS_LIST=256 DG_LL_GMM_M=128 CHECK_GMM_M=1 ENABLE_TIMER=1 SKIP_BUILD=0 bash scripts/run_ep64_fp8_combine.sh
+# 采集 M256 对照流水
+BS_LIST=256 DG_LL_GMM_M=256 ENABLE_TIMER=1 SKIP_BUILD=1 BASE_PORT=29601 bash scripts/run_ep64_fp8_combine.sh
+# 比较无打点性能，每轮写入独立的时间戳目录
+BS_LIST=256 DG_LL_GMM_M=256 ENABLE_TIMER=0 SKIP_BUILD=1 BASE_PORT=29602 bash scripts/run_ep64_fp8_combine.sh
+BS_LIST=256 DG_LL_GMM_M=128 ENABLE_TIMER=0 SKIP_BUILD=1 BASE_PORT=29603 bash scripts/run_ep64_fp8_combine.sh
 ```
 
 默认 `SKIP_BUILD=0`，启动器每次在 node0 容器内执行一次 `build_ext --inplace` 增量构建。设为 `1` 时，node0 直接导入并核对共享 checkout 中的 `_C`，成功后再通过 SSH 和 `docker exec` 在 8 个容器内各启动 8 个进程。设备 kernel 在首次遇到新形状或 JIT 缓存未命中时仍会编译。构建和 worker 使用 HTTP/HTTPS 代理 `http://141.1.171.5:55667`。容器内 JIT 缓存和 GCC 12 兼容头分别位于 `/tmp/dg_jit_cache_ep64` 和 `/tmp/dg_stdlib_shim`。可用 `PROFILE_SYNC=1 ENABLE_TIMER=1` 采带向量完成等待的诊断流水。
 
 共享盘 `ep64_logs/<时间戳>/` 保存各节点的日志、逐 rank 样本和可选的 trace。汇总先对每个 rank 的 30 次无打点 kernel 求均值，再列出 64 个 rank 均值的平均值和极差（最大减最小）。每个 rank 的 trace JSON 按物理 AI Core 分组，前三行依次是 AIC、AIV0 和 AIV1，下面是本核实际出现的 combine 细分轨道。
 
-发送侧的 `AIV_COMBINE_BLOCK` 每核、每个 routed M 块记录一条。起点是本核首次观察到该块 GMM2 的所有 N 块就绪，终点是本核最后一行发送后 MTE3→S 等待返回；它包含各行之间交错的工作。一个满块为 256 行，每个 AIV1 发 8 行。尾块只记录有行的核。发送侧不插入量化 V→S 等待。`pool_m_block` 是 rank 内的块号，同一块所有参与核的最晚终点给出该 rank 的发送完成时刻。接收端消费和 reduce 有各自的打点。
+发送侧的 `AIV_COMBINE_BLOCK` 每核、每个 routed M 块记录一条。起点是本核首次观察到该块 GMM2 的所有 N 块就绪，终点是本核最后一行发送后 MTE3→S 等待返回。满 M128 块每个 AIV1 发 4 行，满 M256 块发 8 行。两种模式每个 token 都只发一次。比较同批次的首个块 ready、`all_send_done` 和无打点慢 rank 延迟；单块耗时对应的行数随设置变化。
 
 流水图隐藏 `KERNEL_TIMING` 和所有 `*_WAIT` 时间条。完整事件及其原始周期保存在 CSV 中。已有的 Timer v5 和 v6 周期 CSV 均可在 CPU 上重新出图。
 
@@ -205,7 +207,7 @@ python3 deep_gemm/mega/timer.py /path/to/rank0000_timer.csv --out-dir /tmp/group
 python3 scripts/report_ep64_combine.py
 ```
 
-脚本对两个 BS 独立查找最近一次两种格式都包含 64 个 rank 文件的采集。如果只有部分 rank，会列出缺失范围，并在同一次采集的共有 rank 上比较。默认读 `ep64_logs`，也可指定 `--root` 或用 `--run` 固定时间戳。报告优先读完整周期 CSV，只有 JSON 时会注明不可恢复的指标；同一批次的 msprof CSV 用于计算无 kernel 打点的逐轮慢 rank 耗时和极差。
+报告支持仅有 MXFP8 的采集。用 `python3 scripts/report_ep64_combine.py --run <时间戳>` 为每轮分别生成 TXT，报告中的 node0 配置行包含实际 `gmm_m`。默认读 `ep64_logs`，可用 `--root` 指定其他目录。
 
 终端会打印 `ep64_logs/reports/` 下本次 TXT 文件的路径和字节数。按文件编号复制到评论即可，每份最多 60,000 字节，最多三份。
 

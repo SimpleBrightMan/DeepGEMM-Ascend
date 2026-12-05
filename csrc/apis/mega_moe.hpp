@@ -107,7 +107,7 @@ static auto get_symm_buffer_size_for_mega_moe(
         auto shared_l1_acts_sf = config.num_shared_experts > 0 ? x_sf : torch::Tensor();
         auto shared_l2_acts = config.num_shared_experts > 0 ? slice_buffer(buffer, workspace.shared_l2_acts.data.offset,
             {num_tokens, shared_intermediate_hidden}, torch::kFloat8_e4m3fn) : torch::Tensor();
-        // Linear2 SFs are physical storage: [M-block, K-pair, M] with fixed BLOCK_M
+        // Physical Linear2 scale storage is [M-block, K-pair, active GMM block M].
         auto shared_l2_acts_sf = config.num_shared_experts > 0 ? slice_buffer(buffer, workspace.shared_l2_acts.sf.offset,
             {config.num_padded_shared_rows * (shared_intermediate_hidden / MX_SF_DIVISOR)}, torch::kInt16) : torch::Tensor();
         auto l1_acts = slice_buffer(buffer, workspace.routed.l1_acts.data.offset, {num_ring_tokens, hidden}, torch::kFloat8_e4m3fn);
@@ -244,6 +244,7 @@ static void fp8_fp4_mega_moe(
 }
 
 static void register_apis(py::module_& m) {
+    m.def("_mega_moe_ll_gmm_block_m", &deep_gemm::ll_gmm_block_m, py::arg("num_tokens"));
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
     py::class_<SymmBuffer>(m, "SymmBuffer")
         .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),
