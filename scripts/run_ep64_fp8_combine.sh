@@ -13,7 +13,7 @@ base_port=${BASE_PORT:-29600}
 timer=${ENABLE_TIMER:-0}
 sync=${PROFILE_SYNC:-${DG_LL_COMBINE_PROFILE_SYNC:-0}}
 routing=${ROUTING:-balanced}
-read -ra batches <<< "${BS_LIST:-64 1024}"
+read -ra batches <<< "${BS_LIST:-64 256 1024}"
 
 load_env() {
     export http_proxy=http://141.1.171.5:55667 https_proxy=http://141.1.171.5:55667

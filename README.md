@@ -176,7 +176,7 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 
 #### 共享盘和 `deepep_test` 容器的 EP64 对照
 
-在 `141.61.54.180` 宿主机上进入共享 checkout。默认依次测 BF16 和优化 MXFP8，使用 Flash 配置、balanced 路由、BS64 和 BS1024。
+在 `141.61.54.180` 宿主机上进入共享 checkout。默认依次测 BF16 和优化 MXFP8，使用 Flash 配置、balanced 路由、BS64、BS256 和 BS1024。
 
 ```bash
 cd /mnt/share/t00953803/DeepGEMM-Ascend

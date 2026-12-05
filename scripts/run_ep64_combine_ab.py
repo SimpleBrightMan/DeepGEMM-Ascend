@@ -62,7 +62,7 @@ def main():
     parser.add_argument('--runtime', type=Path, help='prebuilt master runtime containing deep_gemm/ and tests/; otherwise build the Git HEAD')
     parser.add_argument('--env-file', help='absolute environment script available on each node')
     parser.add_argument('--python', default='python3')
-    parser.add_argument('--num-tokens', nargs='+', type=int, default=[64, 1024])
+    parser.add_argument('--num-tokens', nargs='+', type=int, default=[64, 256, 1024])
     parser.add_argument('--routing', choices=['balanced','uniform','skew'], default='balanced')
     parser.add_argument('--timer', type=int, choices=(0,1), default=0)
     parser.add_argument('--port', type=int, default=29640)
