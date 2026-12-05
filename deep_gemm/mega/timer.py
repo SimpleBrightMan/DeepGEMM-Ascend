@@ -9,7 +9,7 @@ import sys
 
 
 # Keep in sync with include/deep_gemm/mega_moe_timer.hpp.
-TIMER_PROTOCOL_VERSION = 6
+TIMER_PROTOCOL_VERSION = 10
 FIXED_NAMES = [
     'KERNEL_TIMING', 'AIV_METADATA', 'AIC_METADATA_WAIT', 'AIC_END_SYNC',
     'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC',
@@ -26,7 +26,8 @@ DYNAMIC_NAMES_V5 = [
     'AIV_COMBINE_REDUCE_READY_WAIT', 'AIV_COMBINE_REDUCE_VECTOR',
 ]
 BLOCK_SEND = 'AIV_COMBINE_BLOCK'
-DYNAMIC_NAMES = [BLOCK_SEND if name == 'AIV_COMBINE_ISSUE' else name for name in DYNAMIC_NAMES_V5]
+DYNAMIC_NAMES_V6 = [BLOCK_SEND if name == 'AIV_COMBINE_ISSUE' else name for name in DYNAMIC_NAMES_V5]
+DYNAMIC_NAMES = ['AIV0_COMBINE_QUANT_TILE' if name == 'AIV_COMBINE_QUANT_ISSUE' else name for name in DYNAMIC_NAMES_V6]
 MAX_DYNAMIC_ITER = 8192
 N_CORE_COUNT = 96
 COUNTERS_PER_CORE = ((len(FIXED_NAMES) + len(DYNAMIC_NAMES) * MAX_DYNAMIC_ITER) * 2 + 15) // 16 * 16
@@ -37,13 +38,14 @@ VERSION_OFFSET = COUNTERS_PER_CORE - 1
 CYCLES_PER_US = 1000  # asc_get_system_cycle uses the 1 GHz system counter.
 
 LANES = ('AIC', 'AIV0', 'AIV1')
-AIV0_ONLY = {'AIV_METADATA', 'AIV_GMM1_PROLOGUE_ISSUE', 'AIV_GMM2_PROLOGUE_ISSUE'}
+AIV0_ONLY = {'AIV_METADATA', 'AIV_GMM1_PROLOGUE_ISSUE', 'AIV_GMM2_PROLOGUE_ISSUE', 'AIV0_COMBINE_QUANT_TILE'}
 AIV_BOTH = {
     'AIV_REDUCE_ISSUE', 'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC',
     'AIV_COMBINE_RECV_ISSUE', 'AIV_COMBINE_DEQUANT_REDUCE_ISSUE', 'AIV_COMBINE_WRITEBACK_ISSUE',
     'AIV_COMBINE_REDUCE_READY_WAIT', 'AIV_COMBINE_REDUCE_VECTOR',
 }
 COMBINE_TRACKS = {
+    'AIV0_COMBINE_QUANT_TILE': (3, 'GMM2 tile quantize and publish'),
     BLOCK_SEND: (5, 'M block send complete'),
     'AIV_COMBINE_LOAD_ISSUE': (1, 'sender load'),
     'AIV_COMBINE_QUANT_ISSUE': (3, 'quantize issue'),
@@ -63,6 +65,8 @@ def allocate_timer(device):
 
 
 def category(family):
+    if family == 'AIV0_COMBINE_QUANT_TILE':
+        return 'mte3_completion'
     if family == BLOCK_SEND:
         return 'block_send_completion'
     if family.endswith('_VECTOR'):
@@ -80,9 +84,9 @@ def decode(raw, rank=0):
     if len(raw) != TOTAL_BUFFER_SIZE:
         raise ValueError(f'rank {rank}: expected {TOTAL_BUFFER_SIZE} int64 values for timer v{TIMER_PROTOCOL_VERSION}, got {len(raw)}')
     version = int(raw[VERSION_OFFSET])
-    if version not in (5, TIMER_PROTOCOL_VERSION):
+    if version not in (5, 6, TIMER_PROTOCOL_VERSION):
         raise ValueError(f'rank {rank}: unsupported timer version {version}')
-    dynamic_names = DYNAMIC_NAMES_V5 if version == 5 else DYNAMIC_NAMES
+    dynamic_names = {5: DYNAMIC_NAMES_V5, 6: DYNAMIC_NAMES_V6, 10: DYNAMIC_NAMES}[version]
     events = []
     for lane in range(N_CORE_COUNT):
         core, lane_idx = divmod(lane, len(LANES))
@@ -139,10 +143,18 @@ def export_trace(raw, directory, rank=0, file_tag=''):
     with (directory / f'{stem}.csv').open('w', encoding='utf-8', newline='') as out:
         writer = csv.writer(out)
         header = ('rank', 'core', 'lane', 'family', 'local_index', 'start_cycle', 'end_cycle', 'category')
-        writer.writerow((*header, 'pool_m_block') if version == 6 else header)
+        if version >= 6:
+            header += ('pool_m_block',)
+        if version >= 10:
+            header += ('timer_protocol',)
+        writer.writerow(header)
         for event in events:
             row = (*event, category(event[3]))
-            writer.writerow((*row, event[4] if event[3] == BLOCK_SEND else '') if version == 6 else row)
+            if version >= 6:
+                row += (event[4] if event[3] == BLOCK_SEND else '',)
+            if version >= 10:
+                row += (version,)
+            writer.writerow(row)
 
     write_trace_json(events, directory / f'{stem}.json', rank, version)
     return len(events)
@@ -218,6 +230,8 @@ def regroup_csv(path, out_dir):
         reader = csv.DictReader(stream)
         version = 6 if 'pool_m_block' in (reader.fieldnames or ()) else 5
         for row in reader:
+            if 'timer_protocol' in row:
+                version = int(row['timer_protocol'])
             events.append((int(row['rank']), int(row['core']), row['lane'], row['family'],
                            int(row['local_index']), int(row['start_cycle']), int(row['end_cycle'])))
     if not events or len({event[0] for event in events}) != 1:
@@ -227,7 +241,7 @@ def regroup_csv(path, out_dir):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Export a core-grouped trace from a timer v5/v6 buffer or its cycle CSV')
+    parser = argparse.ArgumentParser(description='Export a core-grouped trace from a timer v5/v6/v10 buffer or its cycle CSV')
     parser.add_argument('raw', type=Path, help='little-endian int64 snapshot or rank timer .csv')
     parser.add_argument('--out-dir', required=True, type=Path)
     parser.add_argument('--rank', default=0, type=int)

@@ -1,8 +1,8 @@
 #pragma once
 
 namespace AscendTimer {
-// v6 replaces the row-issue slot with a completed sender block. Keep the v5 buffer size.
-constexpr int TIMER_PROTOCOL_VERSION = 6;
+// v10 adds the AIV0 quant tile window to the v6 layout.
+constexpr int TIMER_PROTOCOL_VERSION = 10;
 enum FixedTiming {
     KERNEL_TIMING_IDX,
     AIV_METADATA,
@@ -32,7 +32,7 @@ enum DynamicTimingType {
     AIV_REDUCE_ISSUE,
     // Former per-row sender slots are reserved for the layout shared with v5.
     AIV_COMBINE_LOAD_ISSUE,
-    AIV_COMBINE_QUANT_ISSUE,
+    AIV0_COMBINE_QUANT_TILE,
     AIV_COMBINE_PUSH_ISSUE,
     AIV_COMBINE_RECV_ISSUE,
     AIV_COMBINE_DEQUANT_REDUCE_ISSUE,

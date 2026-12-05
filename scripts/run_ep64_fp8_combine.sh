@@ -12,6 +12,7 @@ python=${PY_BIN:-/usr/local/python3.12.13/bin/python}
 base_port=${BASE_PORT:-29600}
 timer=${ENABLE_TIMER:-0}
 skip_build=${SKIP_BUILD:-0}  # Set to 1 to reuse the shared checkout's native _C extension.
+check_aiv0=${CHECK_AIV0_QUANT:-0}
 sync=${PROFILE_SYNC:-${DG_LL_COMBINE_PROFILE_SYNC:-0}}
 routing=${ROUTING:-balanced}
 read -ra batches <<< "${BS_LIST:-64 256 1024}"
@@ -33,7 +34,9 @@ run_container() {
     shift
     printf -v inner '%q ' env "REPO_DIR=$repo" "LOG_DIR=$logs" "CANN_ENV=$cann" "PY_BIN=$python" \
         "BASE_PORT=$base_port" "BS_LIST=${batches[*]}" "ROUTING=$routing" \
-        "ENABLE_TIMER=$timer" "PROFILE_SYNC=$sync" "SKIP_BUILD=$skip_build" bash "$repo/scripts/run_ep64_fp8_combine.sh" "$@"
+        "ENABLE_TIMER=$timer" "PROFILE_SYNC=$sync" "SKIP_BUILD=$skip_build" \
+        "CHECK_AIV0_QUANT=$check_aiv0" \
+        bash "$repo/scripts/run_ep64_fp8_combine.sh" "$@"
     printf -v remote 'docker exec %q bash -lc %q' "$container" "$inner"
     ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=no "${nodes[node]}" "$remote"
 }
@@ -62,10 +65,20 @@ prepare_extension() {
         flock 9
         build_extension
     fi
-    "$python" -c 'import pathlib,deep_gemm; p=pathlib.Path(deep_gemm._C.__file__).resolve(); assert p.parent == pathlib.Path.cwd()/"deep_gemm", p; print(p)' || {
-        echo "Could not load _C from $repo/deep_gemm. Use SKIP_BUILD=0 to build it on node0." >&2
+    if ! "$python" - <<'PY'
+from pathlib import Path
+from deep_gemm import _C
+
+path = Path(_C.__file__).resolve()
+assert path.parent == Path.cwd() / "deep_gemm", path
+assert hasattr(_C.SymmBuffer, "_mxfp8_received_rows"), "stale AIV0 quantization extension"
+assert not hasattr(_C, "_mega_moe_ll_first_gmm2_lookahead"), "extension from the send-stagger branch"
+print(path)
+PY
+    then
+        echo "Could not load a compatible _C from $repo/deep_gemm. Use SKIP_BUILD=0 to build it on node0." >&2
         return 1
-    }
+    fi
 }
 
 worker() {
@@ -86,26 +99,22 @@ worker() {
         export CPLUS_INCLUDE_PATH="$shim${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
     fi
 
-    local mode tag="node${node}_${ts}" dir="$logs/$ts" opt logfile
-    local -a options
+    local tag="node${node}_${ts}" dir="$logs/$ts"
     mkdir -p "$dir"
-    for mode in bf16 mxfp8; do
-        opt=0
-        if [[ $mode == mxfp8 ]]; then sleep 5; opt=1; fi
-        export MASTER_PORT=$((base_port + opt)) DG_MEGA_MOE_LL_COMBINE="$mode" DG_LL_FP8_COMBINE="$opt"
-        export DG_LL_COMBINE_PROFILE_SYNC="$sync"
-        options=(--num-processes 8 --hidden 5120 --intermediate-hidden 2304 --num-experts 384
-                 --num-topk 6 --num-shared-experts 1 --activation-clamp 10 --low-latency 1 --skip-baseline
-                 --routing "$routing" --num-tokens "${batches[@]}" --output-tag "$tag"
-                 --samples-dir "$dir/${mode}_samples_$tag")
-        if [[ $timer == 1 ]]; then options+=(--timer-dir "$dir/${mode}_timer_$tag"); fi
-        logfile="$dir/${mode}_$tag.log"
-        if [[ $node == 0 ]]; then
-            "$python" -u tests/test_mega_moe.py "${options[@]}" 2>&1 | tee "$logfile"
-        else
-            "$python" -u tests/test_mega_moe.py "${options[@]}" > "$logfile" 2>&1
-        fi
-    done
+    export MASTER_PORT="$base_port" DG_MEGA_MOE_LL_COMBINE=mxfp8 DG_LL_FP8_COMBINE=1
+    export DG_LL_COMBINE_PROFILE_SYNC="$sync"
+    local -a options=(--num-processes 8 --hidden 5120 --intermediate-hidden 2304 --num-experts 384
+                      --num-topk 6 --num-shared-experts 1 --activation-clamp 10 --low-latency 1 --skip-baseline
+                      --routing "$routing" --num-tokens "${batches[@]}" --output-tag "$tag"
+                      --samples-dir "$dir/mxfp8_samples_$tag")
+    if [[ $timer == 1 ]]; then options+=(--timer-dir "$dir/mxfp8_timer_$tag"); fi
+    if [[ $check_aiv0 == 1 ]]; then options+=(--check-aiv0-quant); fi
+    local logfile="$dir/mxfp8_$tag.log"
+    if [[ $node == 0 ]]; then
+        "$python" -u tests/test_mega_moe.py "${options[@]}" 2>&1 | tee "$logfile"
+    else
+        "$python" -u tests/test_mega_moe.py "${options[@]}" > "$logfile" 2>&1
+    fi
 }
 
 summarize() {
@@ -118,37 +127,34 @@ import sys
 
 directory, ts, *batch_args = sys.argv[1:]
 batches = [int(x) for x in batch_args]
-results = {}
-for mode in ('bf16', 'mxfp8'):
-    path = Path(directory) / f'{mode}_node0_{ts}.log'
-    rows, batch = {}, None
-    with path.open() as stream:
-        for line in stream:
-            case = re.search(r'\btokens=\s*(\d+)', line)
-            if case:
-                batch = int(case[1])
-            stats = re.search(r'\brank mean=([\d.]+) us range=([\d.]+) us', line)
-            if stats:
-                if batch is None or batch in rows:
-                    raise ValueError(f'Unexpected result in {path}: {line.strip()}')
-                mean, spread = map(float, stats.groups())
-                if not (math.isfinite(mean) and mean > 0 and math.isfinite(spread) and spread >= 0):
-                    raise ValueError(f'Invalid durations in {path}')
-                rows[batch] = mean, spread
-                batch = None
-    if set(rows) != set(batches):
-        raise ValueError(f'{path}: expected batches {batches}, found {sorted(rows)}')
-    results[mode] = rows
+path = Path(directory) / f'mxfp8_node0_{ts}.log'
+rows, batch = {}, None
+with path.open() as stream:
+    for line in stream:
+        case = re.search(r'\btokens=\s*(\d+)', line)
+        if case:
+            batch = int(case[1])
+        stats = re.search(r'\brank mean=([\d.]+) us range=([\d.]+) us', line)
+        if stats:
+            if batch is None or batch in rows:
+                raise ValueError(f'Unexpected result in {path}: {line.strip()}')
+            mean, spread = map(float, stats.groups())
+            if not (math.isfinite(mean) and mean > 0 and math.isfinite(spread) and spread >= 0):
+                raise ValueError(f'Invalid durations in {path}')
+            rows[batch] = mean, spread
+            batch = None
+if set(rows) != set(batches):
+    raise ValueError(f'{path}: expected batches {batches}, found {sorted(rows)}')
 
-print('BS    BF16 mean/us   range/us    MXFP8 mean/us   range/us    mean speedup')
+print('BS    MXFP8 mean/us   range/us')
 for bs in batches:
-    b, br = results['bf16'][bs]
-    m, mr = results['mxfp8'][bs]
-    print(f'{bs:4d} {b:14.3f} {br:10.3f} {m:16.3f} {mr:10.3f} {b/m:14.3f}x')
+    m, mr = rows[bs]
+    print(f'{bs:4d} {m:13.3f} {mr:10.3f}')
 PY
 }
 
 [[ $skip_build =~ ^[01]$ ]] || { echo 'SKIP_BUILD must be 0 or 1' >&2; exit 2; }
+[[ $check_aiv0 =~ ^[01]$ ]] || { echo 'CHECK_AIV0_QUANT must be 0 or 1' >&2; exit 2; }
 case ${1:-} in
     --build) prepare_extension; exit ;;
     --worker) worker "$2" "$3"; exit ;;

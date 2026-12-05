@@ -42,6 +42,16 @@ class Raw:
 
 
 class TimerTests(unittest.TestCase):
+    def test_aiv0_quant_and_v6_sender_slot(self):
+        raw = Raw()
+        raw.event(1, 'AIV0_COMBINE_QUANT_TILE', 2100, 3600)
+        self.assertIn((0, 0, 'AIV0', 'AIV0_COMBINE_QUANT_TILE', 0, 2100, 3600), timer.decode(raw))
+        raw = Raw()
+        for lane in range(timer.N_CORE_COUNT):
+            raw.data[lane * timer.COUNTERS_PER_CORE + timer.VERSION_OFFSET] = 6
+        raw.event(2, 'AIV0_COMBINE_QUANT_TILE', 2100, 3600)
+        self.assertIn((0, 0, 'AIV1', 'AIV_COMBINE_QUANT_ISSUE', 0, 2100, 3600), timer.decode(raw))
+
     def test_flash_ep64_simulation_routes_balance_across_ep8(self):
         # Load just the pure routing function; the benchmark module imports torch_npu.
         source = Path(__file__).with_name('test_mega_moe.py').read_text(encoding='utf-8')

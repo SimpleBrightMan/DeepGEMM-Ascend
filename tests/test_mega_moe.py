@@ -301,6 +301,49 @@ def sync_before_forward(group):
         dist.all_reduce(torch.ones(1, device='npu', dtype=torch.float32), group=group)
 
 
+def check_aiv0_quant(case, *, compile_only=False):
+    """Compare the received data, E8M0 scales and output with the whole-row MXFP8 path."""
+    buf = case.buffer
+    key = 'DG_LL_FP8_COMBINE'
+    previous = os.environ.get(key)
+    if not compile_only:
+        rows = buf.handle._mxfp8_received_rows(buf.group.size(), buf.num_experts, buf.num_max_tokens_per_rank,
+                                               buf.num_topk, buf.hidden, buf.intermediate_hidden, buf.num_shared_experts)
+        valid = case.topk_idx.cpu() >= 0
+        payload = buf.hidden + buf.hidden // 32  # H=5120 has exactly 160 scale bytes.
+    samples = []
+    try:
+        for mode in ('0', '1'):
+            os.environ[key] = mode
+            if compile_only:
+                case.run_fused(low_latency=True)
+                continue
+            rows.fill_(0x55 if mode == '0' else 0xaa)
+            torch.npu.synchronize()
+            dist.barrier(buf.group)
+            out = torch.full_like(case.y, float('nan'))
+            case.run_fused(low_latency=True, out=out)
+            received = rows.cpu()[:, :case.y.size(0), :payload].transpose(0, 1)
+            samples.append((received[valid], out.cpu()))
+    finally:
+        if previous is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = previous
+    if compile_only:
+        return
+    (ref, ref_y), (got, got_y) = samples
+    checks = torch.tensor([torch.equal(ref[:, :buf.hidden], got[:, :buf.hidden]),
+                           torch.equal(ref[:, buf.hidden:], got[:, buf.hidden:]),
+                           torch.equal(ref_y.view(torch.uint8), got_y.view(torch.uint8)) and torch.isfinite(got_y).all().item()],
+                          dtype=torch.int32, device=case.y.device)
+    dist.all_reduce(checks, op=dist.ReduceOp.MIN, group=buf.group)
+    if not checks.all().item():
+        raise RuntimeError(f'AIV0 vs AIV1 MXFP8 mismatch (data, scales, output): {checks.tolist()}')
+    if buf.group.rank() == 0:
+        print(f'AIV0 MXFP8 BS{case.y.size(0)}: data, scales and output match on all ranks', flush=True)
+
+
 def benchmark(case, skip_baseline_timing=False, low_latency=None, sample_csv=None):
     sync_before_forward(case.buffer.group)
     profile = partial(bench_msprof, kernel_names='mega_moe_impl', barrier_comm_profiling=True, backend='fast')
@@ -392,6 +435,8 @@ def test(local_rank, args):
             try:
                 for config in configs[local_rank::args.num_processes]:
                     prepare(config[3])
+                    if args.check_aiv0_quant:
+                        check_aiv0_quant(case, compile_only=True)
                     case.run_fused(low_latency=args.low_latency)
                     if timer is not None:
                         # Compile timer-on before any rank enters the collective kernel.
@@ -410,8 +455,13 @@ def test(local_rank, args):
                 config = (f'[{case_idx:>{case_width}}/{len(args.configs)}] H/I={hidden:4}/{intermediate_hidden:4} | E={num_experts:3} | '
                           f'topk={num_topk:2} | shared={shared} | tokens={num_tokens:5} | RMSNorm={args.rms_norm}{routing_tag}')
                 if local_rank == 0:
+                    if args.low_latency is True and os.getenv('DG_MEGA_MOE_LL_COMBINE', 'mxfp8') == 'mxfp8':
+                        quant_on_aiv0 = hidden == 5120 and os.getenv('DG_LL_FP8_COMBINE') == '1'
+                        config += f' | combine_quant={"AIV0" if quant_on_aiv0 else "AIV1"}'
                     print(f'{config} | ', end='', flush=True)
                 prepare(num_tokens)
+                if args.check_aiv0_quant:
+                    check_aiv0_quant(case)
                 if not args.skip_correctness:
                     sync_before_forward(group)
                     if case_idx == 1 and case.rms_weight is not None:
@@ -424,7 +474,7 @@ def test(local_rank, args):
                     dist_print(benchmark(case, args.skip_baseline_timing, low_latency=args.low_latency,
                                          sample_csv=sample_csv), once_in_node=True)
                 else:
-                    dist_print('SKIP' if args.skip_correctness else 'PASS', once_in_node=True)
+                    dist_print('SKIP' if args.skip_correctness and not args.check_aiv0_quant else 'PASS', once_in_node=True)
                 if timer is not None:
                     run_timed = partial(case.run_fused, low_latency=args.low_latency, timer=timer)
                     sync_before_forward(group)
@@ -481,10 +531,14 @@ if __name__ == '__main__':
                         help='warm up 10 timer-on forwards per case, then export the 11th to rank-local CSV and JSON')
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
+    parser.add_argument('--check-aiv0-quant', action='store_true', help='compare AIV0 and whole-row MXFP8 data, scales and output')
     args = parser.parse_args()
     if args.output_tag and not all(c.isalnum() or c in '-_' for c in args.output_tag):
         parser.error('--output-tag accepts letters, digits, underscores and hyphens')
     args.low_latency = None if args.low_latency == 'auto' else args.low_latency == '1'
+    if args.check_aiv0_quant and (args.low_latency is not True or any(h != 5120 for h in args.hidden) or
+                                  os.getenv('DG_MEGA_MOE_LL_COMBINE', 'mxfp8') != 'mxfp8'):
+        parser.error('--check-aiv0-quant requires H=5120, --low-latency 1 and MXFP8 combine')
     if args.rms_norm and args.rms_eps is None:
         parser.error('--rms-eps is required when --rms-norm=1')
 
