@@ -16,6 +16,8 @@ bash scripts/run_ep64_fp8_combine.sh --quant-ab
 
 `tail-block/paired` 只取两份 trace 中均在本核最后一次 dispatch、SwiGLU issue 区间结束后开始的相同 rank、core、pool block，适合观察尾段。
 
+若正确性检查失败，脚本在同一目录输出 `quant-failure.txt` 后停止。报告分别计数 routed data、scale、输出位型差异、两版非有限值及 shared BF16 行差异，并附上相同模式复跑的结果。对出现输出问题的一个 rank，无 RMSNorm 时还用两次各自实际接收的路由和 shared 行按原顺序做 CPU FP32 归约，记录首个问题位置及与 CPU 结果的差异。所有诊断都在性能采样之外。
+
 ### 单卡复现
 
 在 Ascend950DT 上构建并测量：

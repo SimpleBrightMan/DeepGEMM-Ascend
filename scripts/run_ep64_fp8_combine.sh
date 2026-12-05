@@ -270,8 +270,17 @@ compare_quant() {
     run_dir="$(cd "$logs" && pwd)/quant_$(date +%Y%m%d_%H%M%S_%N)"
     mkdir "$run_dir"
     echo "EP64 quant comparison: $run_dir (workers=$worker_runtime, BS=$BS_LIST, timer=$timer)"
-    LOG_DIR="$run_dir/grouped" BASE_PORT="$base_port" SKIP_BUILD="$skip_build" \
-        CHECK_STAGED_QUANT=1 DG_LL_COMBINE_STAGED_QUANT=0 bash "$launcher"
+    if ! LOG_DIR="$run_dir/grouped" BASE_PORT="$base_port" SKIP_BUILD="$skip_build" \
+        CHECK_STAGED_QUANT=1 DG_LL_COMBINE_STAGED_QUANT=0 bash "$launcher"; then
+        local diagnostic
+        diagnostic=$(find "$run_dir/grouped" -name '*_quant_failure.txt' -type f -print -quit)
+        if [[ -n $diagnostic ]]; then
+            cp "$diagnostic" "$run_dir/quant-failure.txt"
+            cat "$run_dir/quant-failure.txt"
+            echo "Validation report: $run_dir/quant-failure.txt"
+        fi
+        return 1
+    fi
     sleep 5
     LOG_DIR="$run_dir/staged" BASE_PORT="$((base_port + 1))" SKIP_BUILD=1 \
         CHECK_STAGED_QUANT=0 DG_LL_COMBINE_STAGED_QUANT=1 bash "$launcher"

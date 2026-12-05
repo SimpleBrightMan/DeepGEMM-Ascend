@@ -302,34 +302,77 @@ def sync_before_forward(group):
         dist.all_reduce(torch.ones(1, device='npu', dtype=torch.float32), group=group)
 
 
-def check_staged_quant(case, *, compile_only=False):
+def check_staged_quant(case, *, compile_only=False, report_dir=None):
+    import numpy as np
+    from staged_quant_check import FIELDS, Snapshot, differences, failure_detail
+
     buf = case.buffer
-    if not compile_only:
-        rows = deep_gemm._C._get_mxfp8_wire_rows(buf.handle, buf.num_experts, buf.num_max_tokens_per_rank, buf.num_topk,
-                                                buf.hidden, buf.intermediate_hidden, buf.num_shared_experts)
-        valid = case.topk_idx.cpu() >= 0
-    outputs = []
-    for flag in ('0', '1'):
-        with patch.dict(os.environ, DG_LL_COMBINE_STAGED_QUANT=flag, DG_LL_COMBINE_GROUPED_QUANT='1'):
-            if compile_only:
+    if compile_only:
+        for flag in ('0', '1'):
+            with patch.dict(os.environ, DG_LL_COMBINE_STAGED_QUANT=flag, DG_LL_COMBINE_GROUPED_QUANT='1'):
                 case.run_fused(low_latency=True)
-                continue
-            rows.fill_(0x55 if flag == '0' else 0xaa)
+        return
+
+    rows = deep_gemm._C._get_mxfp8_wire_rows(buf.handle, buf.num_experts, buf.num_max_tokens_per_rank, buf.num_topk,
+                                            buf.hidden, buf.intermediate_hidden, buf.num_shared_experts)
+    valid = (case.topk_idx.cpu().numpy() >= 0)
+    n, hidden = case.y.shape
+    shared = None
+    if buf.num_shared_experts:
+        # Layout::combine_input places one full BF16 shared slot immediately after the routed slots.
+        offset = rows.data_ptr() - buf.buffer.data_ptr() + rows.numel()
+        shared = buf.buffer.narrow(0, offset, n * hidden * 2).view(torch.int16).reshape(n, hidden)
+
+    def capture(flag):
+        with patch.dict(os.environ, DG_LL_COMBINE_STAGED_QUANT=flag, DG_LL_COMBINE_GROUPED_QUANT='1'):
+            # No rank may mutate its peer-visible region while a previous launch is still active.
             torch.npu.synchronize()
             dist.barrier(buf.group)
+            rows.fill_(0x55 if flag == '0' else 0xaa)
             y = torch.full_like(case.y, float('nan'))
+            torch.npu.synchronize()
+            dist.barrier(buf.group)
             case.run_fused(low_latency=True, out=y)
-            received = rows.cpu()[:, :y.size(0), :5280].transpose(0, 1)
-            outputs.append((received[valid], y.cpu()))
-    if compile_only:
-        return
-    (ref, ref_y), (got, got_y) = outputs
-    ok = torch.tensor([torch.equal(ref[:, :5120], got[:, :5120]), torch.equal(ref[:, 5120:], got[:, 5120:]),
-                       torch.equal(ref_y.view(torch.uint8), got_y.view(torch.uint8)) and torch.isfinite(got_y).all().item()],
-                      dtype=torch.int32, device=case.y.device)
-    dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=buf.group)
-    if not ok.all().item():
-        raise RuntimeError(f'Grouped/staged fused mismatch (data, scales, output): {ok.tolist()}')
+            torch.npu.synchronize()
+            dist.barrier(buf.group)
+            wire = rows.to(device='cpu', copy=True)[:, :n, :hidden + hidden // 32].transpose(0, 1).contiguous().numpy()
+            wire[~valid] = 0
+            shared_bits = shared.to(device='cpu', copy=True).numpy().view(np.uint16) if shared is not None else None
+            bits = (y.cpu().view(torch.int16).numpy().view(np.uint16) if y.dtype == torch.bfloat16 else
+                    y.cpu().view(torch.int32).numpy().view(np.uint32))
+            return Snapshot(wire, shared_bits, bits)
+
+    ref, got = capture('0'), capture('1')
+    local = torch.tensor(differences(ref, got), dtype=torch.int64, device=case.y.device)
+    gathered = [torch.empty_like(local) for _ in range(buf.group.size())]
+    dist.all_gather(gathered, local, group=buf.group)
+    counts = torch.stack(gathered).cpu().numpy()
+    bad_ranks = np.flatnonzero(counts[:, :5].any(axis=1))
+    if len(bad_ranks):
+        output_ranks = np.flatnonzero(counts[:, 2:5].any(axis=1))
+        first = int(output_ranks[0] if len(output_ranks) else bad_ranks[0])
+        lines = [f'BS{n} failing_ranks={bad_ranks.tolist()}', 'counts ' + ' '.join(FIELDS),
+                 f'global grouped/staged {counts.sum(axis=0).tolist()}', f'rank{first} grouped/staged {counts[first].tolist()}']
+        diagnostic = None
+        if buf.group.rank() == first:
+            lines.extend(failure_detail(ref, got, valid, case.rms_weight is not None))
+            if report_dir is not None:
+                report_dir.mkdir(parents=True, exist_ok=True)
+                diagnostic = report_dir / f'bs{n}_rank{first:04}_quant_failure.txt'
+                diagnostic.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        # Keep the original failure. Same-mode repeats determine whether each launch is reproducible.
+        for flag, name, previous in [('0', 'grouped', ref), ('1', 'staged', got)]:
+            local = torch.tensor(differences(previous, capture(flag)), dtype=torch.int64, device=case.y.device)
+            dist.all_reduce(local, group=buf.group)
+            lines.append(f'global {name}/{name} repeat {local.tolist()} (nonfinite columns are first/repeat)')
+        if buf.group.rank() == first:
+            message = '\n'.join(lines) + '\n'
+            print(message, flush=True)
+            if diagnostic is not None:
+                diagnostic.write_text(message, encoding='utf-8')
+        dist.barrier(buf.group)
+        raise RuntimeError(f'BS{n} grouped/staged validation failed on {len(bad_ranks)} rank(s), '
+                           f'global counts {counts.sum(axis=0).tolist()} ({", ".join(FIELDS)}), detail on rank {first}')
     if buf.group.rank() == 0:
         print(f'BS{case.y.size(0)} grouped/staged: received data, scales and final output match on all ranks', flush=True)
 
@@ -489,7 +532,7 @@ def test(local_rank, args):
                     print(f'{config} | ', end='', flush=True)
                 prepare(num_tokens)
                 if args.check_staged_quant:
-                    check_staged_quant(case)
+                    check_staged_quant(case, report_dir=args.samples_dir)
                 if args.check_optimized_send and num_tokens == 256:
                     check_optimized_send(case)
                 if not args.skip_correctness:
