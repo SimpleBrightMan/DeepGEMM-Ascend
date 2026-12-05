@@ -57,11 +57,23 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
         else
             DJ_HOST_ASSERT(mode == "bf16", "DG_MEGA_MOE_LL_COMBINE must be mxfp8, bf16 or half_bf16");
     }
+    // Use the grouped quantizer and interleaved row ownership on the measured LL sender shape.
+    bool optimize_send = std::string_view(combine_format) == "MxFp8Optimized" and
+                         config.num_ranks == 64 and args.num_tokens == 256 and config.num_max_tokens_per_rank == 256 and
+                         config.hidden == 5120 and config.num_topk == 6 and config.num_experts == 384 and
+                         config.num_shared_experts == 1 and args.y.scalar_type() == torch::kBFloat16 and args.rms_weight == nullptr;
+    if (optimize_send) {
+        if (const char* setting = std::getenv("DG_LL_COMBINE_OPTIMIZED_SEND")) {
+            const std::string_view value(setting);
+            DJ_HOST_ASSERT(value == "0" or value == "1", "DG_LL_COMBINE_OPTIMIZED_SEND must be 0 or 1");
+            optimize_send = value == "1";
+        }
+    }
     const auto code = std::format(R"(
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::mega_moe::layout::CombineWireFormat::{}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::mega_moe::layout::CombineWireFormat::{}, {}{}>);
 }}
 
 )",
@@ -69,7 +81,7 @@ static void __instantiate() {{
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
-        args.rms_weight != nullptr, combine_format, args.timer != nullptr);
+        args.rms_weight != nullptr, combine_format, args.timer != nullptr, optimize_send ? ", true" : "");
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_moe", code);
         return;
