@@ -302,20 +302,13 @@ def sync_before_forward(group):
 
 
 def check_send_order(case, *, compile_only=False):
-    """Compare LL MXFP8 send orders and, for BS256 tile assembly, the whole-row reference."""
+    """Compare two LL MXFP8 send orders on identical weights and routing before profiling."""
     key = 'DG_LL_MXFP8_SEND_STAGGER'
     previous = os.environ.get(key)
-    opt_key = 'DG_LL_FP8_COMBINE'
-    previous_opt = os.environ.get(opt_key)
-    variants = [('0', previous_opt), ('1', previous_opt)]
-    if previous_opt == '1' and deep_gemm._C._mega_moe_tile_combine_shape(*case.y.shape):
-        variants.append(('0', '0'))  # Existing whole-row MXFP8 path on identical inputs.
     outputs = []
     try:
-        for order, opt in variants:
+        for order in ('0', '1'):
             os.environ[key] = order
-            if opt is not None:
-                os.environ[opt_key] = opt
             if compile_only:
                 case.run_fused(low_latency=True)
             else:
@@ -328,18 +321,13 @@ def check_send_order(case, *, compile_only=False):
             os.environ.pop(key, None)
         else:
             os.environ[key] = previous
-        if previous_opt is None:
-            os.environ.pop(opt_key, None)
-        else:
-            os.environ[opt_key] = previous_opt
     if not compile_only:
-        match = torch.isfinite(outputs[0]).all()
-        for other in outputs[1:]:
-            match = match & (outputs[0].view(torch.int16) == other.view(torch.int16)).all()
+        linear, staggered = outputs
+        match = torch.isfinite(staggered).all() & (linear.view(torch.int16) == staggered.view(torch.int16)).all()
         all_match = match.to(torch.int32).reshape(1)
         dist.all_reduce(all_match, op=dist.ReduceOp.MIN, group=case.buffer.group)
         if not all_match.item():
-            raise RuntimeError('MXFP8 output is non-finite or differs bitwise between tested variants on at least one rank')
+            raise RuntimeError('Linear and staggered MXFP8 outputs are non-finite or differ bitwise on at least one rank')
 
 
 def benchmark(case, skip_baseline_timing=False, low_latency=None, sample_csv=None):
@@ -461,9 +449,6 @@ def test(local_rank, args):
                         wire = os.getenv('DG_MEGA_MOE_LL_COMBINE', 'mxfp8')
                         stagger = deep_gemm._C._mega_moe_ll_mxfp8_send_stagger(num_tokens, num_ranks, wire)
                         config += f' | send_order={"staggered" if stagger else "linear"}'
-                        if wire == 'mxfp8':
-                            tiled = os.getenv('DG_LL_FP8_COMBINE') == '1' and deep_gemm._C._mega_moe_tile_combine_shape(num_tokens, hidden)
-                            config += f' | combine_quant={"ntile" if tiled else "row"}'
                         if args.check_send_order:
                             config += ' | verify_send_order=1'
                     print(f'{config} | ', end='', flush=True)

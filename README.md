@@ -181,7 +181,7 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 ```bash
 cd /mnt/share/t00953803/DeepGEMM-Ascend
 bash scripts/run_ep64_fp8_combine.sh
-# 另采每个 rank 的 Timer v8 流水
+# 另采每个 rank 的 Timer v7 流水
 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
 # 复用共享盘上已编译的 _C 并采集流水
 SKIP_BUILD=1 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
@@ -196,17 +196,6 @@ BS_LIST="256 1024" DG_LL_FIRST_GMM2_LOOKAHEAD=auto SKIP_BUILD=1 ENABLE_TIMER=1 b
 ```
 
 每次运行后用 `scripts/report_ep64_combine.py --run <时间戳>` 固定本轮。比较相同格式的 `first_gmm2_issue`、`block0_send_done`、`all_send_done` 和无 kernel 打点的 64-rank 延迟。用 `BS_LIST=1024 DG_LL_FIRST_GMM2_LOOKAHEAD=1` 可单独验证大批量的调度假设。
-
-#### BS256 的 GMM2 分 tile 量化实验
-
-LL 优化 MXFP8 在实际 BS256、H5120 自动启用 `combine_quant=ntile`。每个 routed GMM2 N-tile 的 FIX 写回结束后，在已有分片进度字低 8 位累加计数，并在高位设置对应的 N-tile 位。AIV1 每次挑一个已就绪的 256 通道片，跨行读取本核至多 8 行。两个 4 KiB 输入槽配合两组 42,240 B 的整行输出缓冲；每片的 FP8 数据和 8 个 scale 直接写入各自的行内偏移。20 片拼齐后仍逐行发送 5,280 B。BS1024 使用原有整行量化。
-
-```bash
-# 首次构建最新 _C。对齐历史 lookahead=2，并在采集前逐位对照整行 MXFP8 结果。
-BS_LIST=256 DG_LL_FIRST_GMM2_LOOKAHEAD=2 SKIP_BUILD=0 CHECK_SEND_ORDER=1 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
-```
-
-TXT 的 `tile_quant` 行统计本核首次观察到全部 20 片就绪前已提交的量化片数，以及从首片到全部就绪的窗口。它反映提交时机；无需在量化和发送之间插入 V→S 诊断等待。`block0_ready` 和 `AIV_COMBINE_BLOCK` 的起点仍使用全块就绪观察值。比较同一 BS、lookahead 和路由的旧 MXFP8 归档与本次无打点的最慢 rank P50/P95。
 
 #### BS1024 的 MXFP8 combine 发送错峰
 
@@ -231,7 +220,7 @@ BS_LIST=1024 DG_LL_FIRST_GMM2_LOOKAHEAD=2 DG_LL_MXFP8_SEND_STAGGER=1 SKIP_BUILD=
 
 `AIV_SWIGLU_TILE` 和 `AIV_SHARED_SWIGLU_TILE` 各记录一个有效 GMM1 tile 的 epilogue。起点是首个 stage 提交 SwiGLU 前（FIX/权重等待仍排在 V 上），终点是最后一个 stage 的输出和 scale 经 MTE3→S 确认写完。满 tile 的两个半块合在同一条内，区间可包含两次推进间穿插的工作。关闭 timer 后没有这些诊断同步。
 
-流水图隐藏 `KERNEL_TIMING` 和所有 `*_WAIT` 时间条。完整事件及其原始周期保存在 CSV 中。Timer v5 到 v8 的周期 CSV 均可在 CPU 上重新出图。
+流水图隐藏 `KERNEL_TIMING` 和所有 `*_WAIT` 时间条。完整事件及其原始周期保存在 CSV 中。已有的 Timer v5、v6 和 v7 周期 CSV 均可在 CPU 上重新出图。
 
 ```bash
 python3 deep_gemm/mega/timer.py /path/to/rank0000_timer.csv --out-dir /tmp/grouped-traces
@@ -284,7 +273,7 @@ EP64 启动器将主节点显式设置的这三个变量传给所有 worker。�
 
 #### 单机 EP8：采集 Flash EP64 算量模拟的设备侧 timer
 
-设备源码基于官方 `main` 的 `fd5d22d`。此分支采集 v8，解码器兼容 v5/v6/v7，计时缓冲区大小保持一致。
+设备源码基于官方 `main` 的 `fd5d22d`。此分支采集 v7，解码器兼容 v5/v6，计时缓冲区大小与 v5/v6 相同。
 真实 EP64 共 384 个 routed experts，每 rank 6 个。这里用实际 EP8、48 个 routed experts 保持每 rank 6 个，
 H5120 / I2304 / TopK6；exact balanced 路由下每专家收 BS 条。`shared=1` 是 Flash 配置，`shared=0` 只是附加对照。
 这是单机算量模拟，不是 EP64 通信、拓扑或端到端实测。用 8 张健康独占卡；两版各用独立 JIT 缓存和输出目录。

@@ -67,7 +67,7 @@ prepare_extension() {
         flock 9
         build_extension
     fi
-    "$python" -c 'import pathlib,deep_gemm; p=pathlib.Path(deep_gemm._C.__file__).resolve(); assert p.parent == pathlib.Path.cwd()/"deep_gemm", p; assert deep_gemm._C._mega_moe_tile_combine_shape(256,5120); print(p)' || {
+    "$python" -c 'import pathlib,deep_gemm; p=pathlib.Path(deep_gemm._C.__file__).resolve(); assert p.parent == pathlib.Path.cwd()/"deep_gemm", p; deep_gemm._C._mega_moe_ll_mxfp8_send_stagger(1024, 64, "mxfp8"); print(p)' || {
         echo "Could not load _C from $repo/deep_gemm. Use SKIP_BUILD=0 to build it on node0." >&2
         return 1
     }

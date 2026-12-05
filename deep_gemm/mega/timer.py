@@ -9,7 +9,7 @@ import sys
 
 
 # Keep in sync with include/deep_gemm/mega_moe_timer.hpp.
-TIMER_PROTOCOL_VERSION = 8
+TIMER_PROTOCOL_VERSION = 7
 FIXED_NAMES = [
     'KERNEL_TIMING', 'AIV_METADATA', 'AIC_METADATA_WAIT', 'AIC_END_SYNC',
     'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC',
@@ -27,14 +27,11 @@ DYNAMIC_NAMES_V5 = [
 ]
 BLOCK_SEND = 'AIV_COMBINE_BLOCK'
 BLOCK_DISPATCH = 'AIV_DISPATCH_BLOCK'
-TILE_LEAD = 'AIV_COMBINE_TILE_LEAD'
-BLOCK_FAMILIES = {BLOCK_SEND, BLOCK_DISPATCH, TILE_LEAD}
+BLOCK_FAMILIES = {BLOCK_SEND, BLOCK_DISPATCH}
 DYNAMIC_NAMES_V6 = [BLOCK_SEND if name == 'AIV_COMBINE_ISSUE' else name for name in DYNAMIC_NAMES_V5]
 V7_FAMILIES = {'AIV_DISPATCH_ISSUE': BLOCK_DISPATCH, 'AIV_SWIGLU_ISSUE': 'AIV_SWIGLU_TILE',
                'AIV_SHARED_SWIGLU_ISSUE': 'AIV_SHARED_SWIGLU_TILE'}
-DYNAMIC_NAMES_V7 = [V7_FAMILIES.get(name, name) for name in DYNAMIC_NAMES_V6]
-DYNAMIC_NAMES = [TILE_LEAD if name == 'AIV_COMBINE_LOAD_ISSUE' else
-                 'AIV_COMBINE_TILE_META' if name == 'AIV_COMBINE_QUANT_ISSUE' else name for name in DYNAMIC_NAMES_V7]
+DYNAMIC_NAMES = [V7_FAMILIES.get(name, name) for name in DYNAMIC_NAMES_V6]
 MAX_DYNAMIC_ITER = 8192
 N_CORE_COUNT = 96
 COUNTERS_PER_CORE = ((len(FIXED_NAMES) + len(DYNAMIC_NAMES) * MAX_DYNAMIC_ITER) * 2 + 15) // 16 * 16
@@ -52,7 +49,6 @@ AIV_BOTH = {
     'AIV_COMBINE_REDUCE_READY_WAIT', 'AIV_COMBINE_REDUCE_VECTOR',
 }
 COMBINE_TRACKS = {
-    TILE_LEAD: (1, 'first to all N-tiles ready'),
     BLOCK_DISPATCH: (11, 'M block dispatch complete'),
     'AIV_SWIGLU_TILE': (12, 'SwiGLU tile complete'),
     'AIV_SHARED_SWIGLU_TILE': (12, 'SwiGLU tile complete'),
@@ -75,8 +71,6 @@ def allocate_timer(device):
 
 
 def category(family):
-    if family == TILE_LEAD:
-        return 'tile_ready_window'
     if family == BLOCK_DISPATCH or family in ('AIV_SWIGLU_TILE', 'AIV_SHARED_SWIGLU_TILE'):
         return 'mte3_completion'
     if family == BLOCK_SEND:
@@ -96,9 +90,9 @@ def decode(raw, rank=0):
     if len(raw) != TOTAL_BUFFER_SIZE:
         raise ValueError(f'rank {rank}: expected {TOTAL_BUFFER_SIZE} int64 values for timer v{TIMER_PROTOCOL_VERSION}, got {len(raw)}')
     version = int(raw[VERSION_OFFSET])
-    if version not in (5, 6, 7, TIMER_PROTOCOL_VERSION):
+    if version not in (5, 6, TIMER_PROTOCOL_VERSION):
         raise ValueError(f'rank {rank}: unsupported timer version {version}')
-    dynamic_names = {5: DYNAMIC_NAMES_V5, 6: DYNAMIC_NAMES_V6, 7: DYNAMIC_NAMES_V7, 8: DYNAMIC_NAMES}[version]
+    dynamic_names = {5: DYNAMIC_NAMES_V5, 6: DYNAMIC_NAMES_V6, 7: DYNAMIC_NAMES}[version]
     events = []
     for lane in range(N_CORE_COUNT):
         core, lane_idx = divmod(lane, len(LANES))
@@ -149,15 +143,6 @@ def export_trace(raw, directory, rank=0, file_tag=''):
     """Write a lossless cycle CSV and compact Chrome/Perfetto JSON for one rank."""
     events = decode(raw, rank)
     version = int(raw[VERSION_OFFSET])
-    early_tiles = {}
-    if version >= 8:
-        meta = 2 * (len(FIXED_NAMES) + DYNAMIC_NAMES.index('AIV_COMBINE_TILE_META') * MAX_DYNAMIC_ITER)
-        for _, core, lane, family, block, _, _ in events:
-            if family == TILE_LEAD:
-                n = int(raw[(core * len(LANES) + LANES.index(lane)) * COUNTERS_PER_CORE + meta + 2 * block])
-                if not 0 <= n < 20:
-                    raise ValueError(f'rank {rank} core {core} block {block}: invalid early tile count {n}')
-                early_tiles[core, block] = n
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     stem = f'rank{rank:04d}_timer' + (f'_{file_tag}' if file_tag else '')
@@ -168,8 +153,6 @@ def export_trace(raw, directory, rank=0, file_tag=''):
             header += ('pool_m_block',)
         if version >= 7:
             header += ('timer_protocol',)
-        if version >= 8:
-            header += ('early_quant_tiles',)
         writer.writerow(header)
         for event in events:
             row = (*event, category(event[3]))
@@ -177,15 +160,13 @@ def export_trace(raw, directory, rank=0, file_tag=''):
                 row += (event[4] if event[3] in BLOCK_FAMILIES else '',)
             if version >= 7:
                 row += (version,)
-            if version >= 8:
-                row += (early_tiles[event[1], event[4]] if event[3] == TILE_LEAD else '',)
             writer.writerow(row)
 
-    write_trace_json(events, directory / f'{stem}.json', rank, version, early_tiles)
+    write_trace_json(events, directory / f'{stem}.json', rank, version)
     return len(events)
 
 
-def write_trace_json(events, path, rank, version=TIMER_PROTOCOL_VERSION, early_tiles=None):
+def write_trace_json(events, path, rank, version=TIMER_PROTOCOL_VERSION):
     """One viewer process per physical core, three main threads followed by optional detail tracks."""
     origin = min(event[-2] for event in events)
     cores = N_CORE_COUNT // len(LANES)
@@ -235,8 +216,6 @@ def write_trace_json(events, path, rank, version=TIMER_PROTOCOL_VERSION, early_t
             args = dict(event_family=family, lane_iteration=index) if track else {}
             if family in BLOCK_FAMILIES:
                 args = dict(event_family=family, pool_m_block=index)
-            if family == TILE_LEAD and early_tiles is not None:
-                args['early_quant_tiles'] = early_tiles[core, index]
             write_event(dict(ph='X', name=name, cat=category(family), pid=pid, tid=tid, args=args,
                              ts=(start - origin) / CYCLES_PER_US, dur=(end - start) / CYCLES_PER_US))
             visible_count += 1
@@ -253,7 +232,6 @@ def write_trace_json(events, path, rank, version=TIMER_PROTOCOL_VERSION, early_t
 
 def regroup_csv(path, out_dir):
     events = []
-    early_tiles = {}
     with path.open(encoding='utf-8-sig', newline='') as stream:
         reader = csv.DictReader(stream)
         version = 6 if 'pool_m_block' in (reader.fieldnames or ()) else 5
@@ -262,16 +240,14 @@ def regroup_csv(path, out_dir):
                 version = int(row['timer_protocol'])
             events.append((int(row['rank']), int(row['core']), row['lane'], row['family'],
                            int(row['local_index']), int(row['start_cycle']), int(row['end_cycle'])))
-            if row['family'] == TILE_LEAD:
-                early_tiles[int(row['core']), int(row['local_index'])] = int(row['early_quant_tiles'])
     if not events or len({event[0] for event in events}) != 1:
         raise ValueError('Expected a nonempty, single-rank timer CSV')
     out_dir.mkdir(parents=True, exist_ok=True)
-    return write_trace_json(events, out_dir / path.with_suffix('.json').name, events[0][0], version, early_tiles)
+    return write_trace_json(events, out_dir / path.with_suffix('.json').name, events[0][0], version)
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Export a core-grouped trace from a timer v5-v8 buffer or its cycle CSV')
+    parser = argparse.ArgumentParser(description='Export a core-grouped trace from a timer v5/v6/v7 buffer or its cycle CSV')
     parser.add_argument('raw', type=Path, help='little-endian int64 snapshot or rank timer .csv')
     parser.add_argument('--out-dir', required=True, type=Path)
     parser.add_argument('--rank', default=0, type=int)

@@ -29,15 +29,6 @@ __aicore__ constexpr uint32_t combine_mxfp8_row_bytes(uint32_t hidden) {
 
 // Logical blocks keep the GM stride and task count independent of the MAD shape
 constexpr uint32_t BLOCK_M = 256, BLOCK_N = 256;
-// The low byte retains the existing completion count. A routed FIX tile sets
-// one unique upper bit in its producer's shard on the BS256 path.
-constexpr uint32_t kTileReadyShift = 8;
-__aicore__ constexpr uint32_t tile_ready_delta(uint32_t n_tile) {
-    return 1u + (1u << (kTileReadyShift + n_tile));
-}
-__aicore__ constexpr bool tile_combine_shape(uint32_t tokens, uint32_t hidden) {
-    return tokens == 256 && hidden == 5120;
-}
 constexpr uint32_t kNumCompletionMBlocks = 16;
 constexpr uint32_t kNumProgressShards = 4;
 constexpr uint8_t kMetadataPrefixesReady = 1, kMetadataComplete = 2;

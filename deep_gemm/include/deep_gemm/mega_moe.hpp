@@ -854,7 +854,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 
 // AIV1: epilogue, dispatch, and combine
 template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, CombineWireFormat kWireFormat,
-          uint32_t kFirstGmm2Lookahead, bool kStaggerSend, bool kTileQuant, typename rmsnorm_type, bool kTimer>
+          uint32_t kFirstGmm2Lookahead, bool kStaggerSend, typename rmsnorm_type, bool kTimer>
 __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                           uint32_t num_tokens, uint32_t rank_idx,
                                           CombineReduceState<kWorkspace>& reduce,
@@ -902,20 +902,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr ub_ptr<bfloat16_t> ub_push_token(1, kPushBF16Elements, ub_progress_delta.offset(1));
     constexpr ub_ptr<uint64_t> ub_ready_sentinel(1, kDataBlockBytes / sizeof(uint64_t), UBSizeBytes - (kLowLatency ? kDataBlockBytes : 0));
     constexpr uint32_t kPushEndAddr = kInplacePush ? kCombineScaleScratchAddr : ub_ready_sentinel.addr;
-    constexpr uint32_t kRowsPerCore = BLOCK_M / kNumAICores;
-    constexpr ub_ptr<bfloat16_t> ub_tile_input(kRowsPerCore, BLOCK_N, ub_push_token.addr);
-    constexpr ub_ptr<uint8_t> ub_packed_bank(kRowsPerCore, kMxBytes, ub_tile_input.offset(2));
-    static_assert(!kTileQuant || (kInplacePush && kLowLatency && kConfig.hidden == 5120 &&
-                                 ub_packed_bank.offset(2) <= kPushEndAddr));
-    // Direction-specific credits. The row-wise MXFP8 variant uses these slots in a different specialization.
-    constexpr PipeEvent<PIPE_MTE2, PIPE_V> tile_input_full{2};
-    constexpr PipeEvent<PIPE_V, PIPE_MTE2> tile_input_empty{1};
-    constexpr PipeEvent<PIPE_V, PIPE_MTE3> packed_bank_full{2};
-    constexpr PipeEvent<PIPE_MTE3, PIPE_V> packed_bank_empty{0};
-    if constexpr (kTileQuant) {
-        notify<PIPE_V, PIPE_MTE2, 2>(tile_input_empty);
-        notify<PIPE_MTE3, PIPE_V, 2>(packed_bank_empty);
-    }
     static_assert(kLowLatency ? ub_push_token.offset(1) <= kPushEndAddr :
         ub_push_token.offset(kNumPushStagesWithEarlyReduce) <= kPushEndAddr, "AIV1 push UB overflow");
     constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type>(ub_push_token.offset(kNumPushStagesWithEarlyReduce));
@@ -953,11 +939,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     copy_gm_to_ub(ub_offsets.template ptr<uint8_t>(), reinterpret_cast<__gm__ uint8_t*>(sym_buffer.offsets), 1, kConfig.num_ranks * sizeof(int64_t), kConfig.num_ranks * sizeof(int64_t));
     notify<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
     wait<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
-    const auto publish_block_progress = [&](layout::ProgressStage stage, uint32_t slot_idx, uint32_t delta = 1) __aicore__ {
+    const auto publish_block_progress = [&](layout::ProgressStage stage, uint32_t slot_idx) __aicore__ {
         const auto progress = kWorkspace.progress.blocks.get_ptr(buffer, kConfig.get_progress_idx(stage, slot_idx, core_idx % layout::kNumProgressShards, kWorkspace.num_max_progress_blocks));
         // FIX has retired; only the other stages need to follow MTE3 stores.
         if (stage == layout::kLinear2Ready) {
-            asc_atomic_add(progress, delta);
+            asc_atomic_add(progress, uint32_t{1});
             return;
         }
         asc_sync_data_barrier(DSB_DDR);
@@ -1229,8 +1215,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if (is_linear1) {
             publish_block_progress(layout::kLinear1Ready, (is_shared ? 0 : num_shared_m_blocks) + pool_block_idx);
         } else if (not is_shared) {
-            const uint32_t delta = kTileQuant ? layout::tile_ready_delta(epi.task_idx % num_n_blocks) : 1u;
-            publish_block_progress(layout::kLinear2Ready, num_shared_m_blocks + pool_block_idx, delta);
+            publish_block_progress(layout::kLinear2Ready, num_shared_m_blocks + pool_block_idx);
         } else {
             const uint32_t local_n = num_n_blocks / kNumLocalityDomains;
             const uint32_t local_task_idx = pool_block_idx * local_n + (epi.task_idx % num_n_blocks) % local_n;
@@ -1250,96 +1235,23 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     };
     CombinePushState push{.m_idx_in_block = core_idx};
 
-    struct {
-        uint32_t block = 0, ready = 0, submitted = 0, input_stage = 0;
-        uint32_t valid_m[2]{};
-    } tile;
-    // One preparation step and one send step can advance in the same scheduler turn.
-    // Never spin here: this AIV also returns the FIX credits that make more tiles ready.
-    const auto prepare_combine_tile = [&]() __aicore__ -> bool {
-        if (tile.block >= num_routed_m_blocks || tile.block - push.pool_block_idx >= 2)
-            return false;
-        constexpr uint32_t n_tiles = kConfig.get_num_linear2_n_blocks();
-        static_assert(!kTileQuant || n_tiles <= 32 - layout::kTileReadyShift);
-        constexpr uint32_t all = (1u << (kTileQuant ? n_tiles : 1u)) - 1;
-        const uint32_t bank = tile.block % 2;
-        if (tile.ready != all) {
-            uint32_t mask = tile.ready;
-            #pragma unroll
-            for (uint32_t shard = 0; shard < layout::kNumProgressShards; ++shard) {
-                const auto idx = kConfig.get_progress_idx(layout::kLinear2Ready, num_shared_m_blocks + tile.block,
-                                                          shard, kWorkspace.num_max_progress_blocks);
-                mask |= asc_load_dev(kWorkspace.progress.blocks.get_ptr(buffer, idx)) >> layout::kTileReadyShift;
-            }
-            if (!mask)
-                return false;
-            const int64_t observed = kTimer && (tile.ready == 0 || mask == all) ? static_cast<int64_t>(asc_get_system_cycle()) : 0;
-            if (tile.ready == 0) {
-                tile.valid_m[bank] = push.expert.advance_to(buffer, tile.block);
-                if constexpr (kTimer)
-                    timer.begin_m_block(AIV_COMBINE_TILE_LEAD, tile.block, core_idx < tile.valid_m[bank] ? observed : 0);
-                wait<PIPE_MTE3, PIPE_V>(packed_bank_empty, bank);
-            }
-            if constexpr (kTimer) {
-                if (mask == all) {
-                    const auto ready = core_idx < tile.valid_m[bank] ? observed : 0;
-                    timer.finish_tile_lead(tile.block, ready, asc_popc(tile.submitted));
-                    timer.begin_m_block(AIV_COMBINE_BLOCK, tile.block, ready);
-                }
-            }
-            tile.ready = mask;
-        }
-        const uint32_t pending = tile.ready & ~tile.submitted;
-        if (!pending)
-            return false;
-        if (core_idx < tile.valid_m[bank]) {
-            const uint32_t n = asc_ffz(~static_cast<uint64_t>(pending));
-            const uint32_t rows = ceil_div(tile.valid_m[bank] - core_idx, kNumAICores);
-            const uint32_t stage = tile.input_stage;
-            tile.input_stage ^= 1;
-            const auto src = routed_output + kConfig.get_ring_m_idx(tile.block, core_idx) * kConfig.hidden + n * BLOCK_N;
-            wait<PIPE_V, PIPE_MTE2>(tile_input_empty, stage);
-            copy_gm_to_ub(ub_tile_input[stage], src, rows, BLOCK_N * sizeof(bfloat16_t),
-                          kNumAICores * kConfig.hidden * sizeof(bfloat16_t), BLOCK_N * sizeof(bfloat16_t),
-                          asc_load_l2_cache_mode::NOTALLOC_DROP);
-            notify<PIPE_MTE2, PIPE_V>(tile_input_full, stage);
-            wait<PIPE_MTE2, PIPE_V>(tile_input_full, stage);
-            if constexpr (kTileQuant)
-                vf_quantize_combine_tile<kConfig.hidden>(ub_tile_input[stage].ptr(), ub_packed_bank[bank].ptr(), rows, n);
-            notify<PIPE_V, PIPE_MTE2>(tile_input_empty, stage);
-            tile.submitted |= 1u << n;
-        } else {
-            tile.submitted = tile.ready;
-        }
-        if (tile.submitted == all) {
-            notify<PIPE_V, PIPE_MTE3>(packed_bank_full, bank);
-            ++tile.block;
-            tile.ready = tile.submitted = 0;
-        }
-        return true;
-    };
-
     // Return routed Linear2 outputs through the same peer slot in each wire format.
     const auto advance_combine_push = [&]() __aicore__ {
-        if (push.pool_block_idx == num_routed_m_blocks)
+        if (push.pool_block_idx == num_routed_m_blocks or (push.m_idx_in_block == core_idx and
+                not comm::is_block_ready<kWorkspace>(buffer, layout::kLinear2Ready,
+                                                    num_shared_m_blocks + push.pool_block_idx,
+                                                    kConfig.get_num_linear2_n_blocks())))
             return;
 
         const uint32_t pool_block_idx = push.pool_block_idx;
         if (push.m_idx_in_block == core_idx) {
-            if constexpr (kTileQuant) {
-                if (pool_block_idx == tile.block)
-                    return;
-                push.valid_m = tile.valid_m[pool_block_idx % 2];
-                wait<PIPE_V, PIPE_MTE3>(packed_bank_full, pool_block_idx % 2);
-            } else {
-                if (!comm::is_block_ready<kWorkspace>(buffer, layout::kLinear2Ready, num_shared_m_blocks + pool_block_idx,
-                                                     kConfig.get_num_linear2_n_blocks()))
-                    return;
-                const int64_t ready_cycle = kTimer ? static_cast<int64_t>(asc_get_system_cycle()) : 0;
-                push.valid_m = push.expert.advance_to(buffer, pool_block_idx);
-                if constexpr (kTimer)
-                    timer.begin_m_block(AIV_COMBINE_BLOCK, pool_block_idx, core_idx < push.valid_m ? ready_cycle : 0);
-            }
+            // Timestamp this core's first successful ready check, before resolving the expert tail.
+            int64_t ready_cycle = 0;
+            if constexpr (kTimer)
+                ready_cycle = static_cast<int64_t>(asc_get_system_cycle());
+            push.valid_m = push.expert.advance_to(buffer, pool_block_idx);
+            if constexpr (kTimer)
+                timer.begin_m_block(AIV_COMBINE_BLOCK, pool_block_idx, core_idx < push.valid_m ? ready_cycle : 0);
             if constexpr (kStaggerSend)
                 push.send_rows.begin(rank_idx, pool_block_idx, core_idx, push.valid_m);
         }
@@ -1361,23 +1273,17 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             // The split-buffer path has a separate credit for its BF16 input.
             if constexpr (kMxFp8 and not kInplacePush)
                 wait<PIPE_V, PIPE_MTE2>(kMxPushInputFree, stage_idx);
-            if constexpr (!kTileQuant) {
-                asc_lock(PIPE_MTE2, stage_idx);
-                copy_gm_to_ub(ub_push_token[stage_idx].ptr(), src, 1, kConfig.hidden,
-                              kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
-                asc_unlock(PIPE_MTE2, stage_idx);
-            }
+            asc_lock(PIPE_MTE2, stage_idx);
+            copy_gm_to_ub(ub_push_token[stage_idx].ptr(), src, 1, kConfig.hidden,
+                          kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
+            asc_unlock(PIPE_MTE2, stage_idx);
 
             const uint32_t dst_rank_idx = combine_metadata >> 24;
             const auto dst = layout::SymBuffer::map(
                 kWorkspace.combine_input.get_ptr(buffer, static_cast<uint64_t>(combine_m_idx) * kConfig.hidden),
                 dst_rank_idx, ub_offsets.ptr());
 
-            if constexpr (kTileQuant) {
-                const auto packed = ub_packed_bank[pool_block_idx % 2].ptr() + (m_idx_in_block / kNumAICores) * kMxBytes;
-                copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(dst), packed, 1, kMxBytes, kMxBytes,
-                              asc_store_l2_cache_mode::NOTALLOC_CLEAN);
-            } else if constexpr (kInplacePush) {
+            if constexpr (kInplacePush) {
                 constexpr ub_ptr<uint8_t> ub_push_scale_scratch(1, layout::kCombineScaleScratchBytes, kCombineScaleScratchAddr);
                 const auto packed = ub_push_token[stage_idx].template ptr<uint8_t>();
                 asc_lock(PIPE_V, stage_idx);
@@ -1413,8 +1319,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
 
         if (push.m_idx_in_block >= push.valid_m) {
-            if constexpr (kTileQuant)
-                notify<PIPE_MTE3, PIPE_V>(packed_bank_empty, pool_block_idx % 2);
             if constexpr (kTimer) {
                 if (core_idx < push.valid_m) {
                     // All of this core's stores for the block are queued. Fence only the final one.
@@ -1469,12 +1373,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         // Prefix-ready experts can fill the first compute wave before metadata fully retires.
         if (not pull_finished and (metadata_ready or (kLowLatency and pull.pool_block_idx < num_first_wave_blocks)))
             advance_dispatch_pull();
-        bool prepared_tile = false;
-        if (metadata_ready) {
-            if constexpr (kTileQuant)
-                prepared_tile = prepare_combine_tile();
+        if (metadata_ready)
             advance_combine_push();
-        }
         // Return epilogue credits and submit sends before spending the remaining turn on reduction
         if (not kLowLatency and pull_finished and epi.m_idx_in_block == 0)
             advance_combine_reduce<kWorkspace, kRMSNorm>(buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, timer, rms_weight, 2);
@@ -1482,17 +1382,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const bool progressed = (pull.pool_block_idx != prev_pull_blk) or (pull.m_idx_in_block != prev_pull_m) or
                 (epi.num_completed_gemms != prev_epi_done) or (epi.m_idx_in_block != prev_epi_m) or
                 (push.pool_block_idx != prev_push_blk) or (push.m_idx_in_block != prev_push_m);
-            if (not progressed and not prepared_tile) {
+            if (not progressed) {
                 comm::backoff();
             }
         }
         return false;
     }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
     if constexpr (kLowLatency) {
-        if constexpr (kTileQuant) {
-            wait<PIPE_MTE3, PIPE_V, 2>(packed_bank_empty);
-            wait<PIPE_V, PIPE_MTE2, 2>(tile_input_empty);
-        }
         if constexpr (kMxFp8 and not kInplacePush) {
             wait<PIPE_MTE3, PIPE_V, num_push_stages>(kMxPushEmpty);
             wait<PIPE_V, PIPE_MTE2, num_push_stages>(kMxPushInputFree);
@@ -1518,7 +1414,7 @@ template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
           uint32_t kNumMaxTokensPerRank, uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t, bool kRMSNorm = false,
           CombineWireFormat kWireFormat = CombineWireFormat::BFloat16, bool kTimer = false,
-          uint32_t kFirstGmm2Lookahead = 2, bool kStaggerSend = false, bool kTileQuant = false>
+          uint32_t kFirstGmm2Lookahead = 2, bool kStaggerSend = false>
 __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp,
                                             layout::SymBuffer sym_buffer,
@@ -1611,7 +1507,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
             asc_sync_inter_wait(PIPE_V, kCombinePushRetiredID);
     } else {
         // AIV1: epilogue, communication, and early reduction
-        aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kWireFormat, kFirstGmm2Lookahead, kStaggerSend, kTileQuant>(buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps, timer);
+        aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kWireFormat, kFirstGmm2Lookahead, kStaggerSend>(buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps, timer);
     }
     // Handoff read retirement without waiting for the final output stores.
     asc_sync_block_arrive(PIPE_MTE2, kCleanupReadyID);

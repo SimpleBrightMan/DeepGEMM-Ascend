@@ -64,16 +64,13 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     }
     const char* combine_format = "BFloat16";
     bool stagger_send = false;
-    bool tile_quant = false;
     if (is_low_latency) {
         const char* choice = std::getenv("DG_MEGA_MOE_LL_COMBINE");
         const std::string_view mode = choice == nullptr ? "mxfp8" : choice;
         stagger_send = ll_mxfp8_send_stagger(args.num_tokens, config.num_ranks, mode);
         if (mode == "mxfp8") {
             const char* optimize = std::getenv("DG_LL_FP8_COMBINE");
-            const bool optimized = optimize != nullptr and std::string_view(optimize) == "1";
-            combine_format = optimized ? "MxFp8Optimized" : "MxFp8";
-            tile_quant = optimized and mega_moe::layout::tile_combine_shape(args.num_tokens, config.hidden);
+            combine_format = optimize != nullptr and std::string_view(optimize) == "1" ? "MxFp8Optimized" : "MxFp8";
         }
         else if (mode == "half_bf16")
             combine_format = "HalfBFloat16";
@@ -84,7 +81,7 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::mega_moe::layout::CombineWireFormat::{}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::mega_moe::layout::CombineWireFormat::{}, {}, {}, {}>);
 }}
 
 )",
@@ -93,7 +90,7 @@ static void __instantiate() {{
         is_low_latency, workspace.num_max_progress_blocks,
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
         args.rms_weight != nullptr, combine_format, args.timer != nullptr,
-        is_low_latency ? ll_first_gmm2_lookahead(args.num_tokens) : 2u, stagger_send, tile_quant);
+        is_low_latency ? ll_first_gmm2_lookahead(args.num_tokens) : 2u, stagger_send);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_moe", code);
         return;

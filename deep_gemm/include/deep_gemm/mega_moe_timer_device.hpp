@@ -40,13 +40,6 @@ public:
         if (data_ != nullptr and lane_ < N_CORE_COUNT and static_cast<uint32_t>(type) < FIXED_TIMING_COUNT)
             write(type, false);
     }
-    __aicore__ void finish_tile_lead(uint32_t block, int64_t full_ready, uint32_t early_tiles) {
-        if (!data_ || lane_ >= N_CORE_COUNT || block >= MAX_DYNAMIC_ITER)
-            return;
-        const auto base = data_ + lane_ * COUNTERS_PER_CORE + 2 * (FIXED_TIMING_COUNT + block);
-        asc_store_dev(base + 2 * AIV_COMBINE_TILE_LEAD * MAX_DYNAMIC_ITER + 1, full_ready);
-        asc_store_dev(base + 2 * AIV_COMBINE_TILE_META * MAX_DYNAMIC_ITER, static_cast<int64_t>(early_tiles));
-    }
     __aicore__ void end(FixedTiming type) {
         if (data_ != nullptr and lane_ < N_CORE_COUNT and static_cast<uint32_t>(type) < FIXED_TIMING_COUNT)
             write(type, true);
