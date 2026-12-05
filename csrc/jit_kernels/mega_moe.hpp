@@ -73,9 +73,15 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     const bool ep64_bs256 = config.num_ranks == 64 and args.num_tokens == 256 and config.num_max_tokens_per_rank == 256 and
                             config.hidden == 5120 and config.num_topk == 6 and config.num_experts == 384 and
                             config.num_shared_experts == 1 and args.y.scalar_type() == torch::kBFloat16 and args.rms_weight == nullptr;
-    // Group scale extraction and balance row ownership on the measured production shape.
-    const bool optimize_send = ep64_bs256 and std::string_view(combine_format) == "MxFp8Optimized" and
-                               not send_replay and send_offset == 0 and read_switch("DG_LL_COMBINE_OPTIMIZED_SEND", "1", true);
+    const std::string_view wire_format(combine_format);
+    bool grouped_quant = false, interleave_rows = false;
+    if (not send_replay and send_offset == 0 and (wire_format == "MxFp8" or wire_format == "MxFp8Optimized")) {
+        const bool optimize_send = read_switch("DG_LL_COMBINE_OPTIMIZED_SEND", "1", true);
+        // The grouped quantizer consumes four adjacent MX32 groups from one row.
+        grouped_quant = config.hidden % (4 * mega_moe::layout::kCombineMxGroup) == 0 and
+                        read_switch("DG_LL_COMBINE_GROUPED_QUANT", "1", optimize_send);
+        interleave_rows = optimize_send and ep64_bs256 and wire_format == "MxFp8Optimized";
+    }
     if (send_replay) {
         DJ_HOST_ASSERT(ep64_bs256,
                        "Send replay requires EP64, BS/capacity 256, H=5120, E=384, topk=6, shared=1 and BF16 output without RMSNorm");
@@ -83,8 +89,8 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
                        "Send replay requires BF16 or optimized MXFP8 combine");
         DJ_HOST_ASSERT(args.replay_routes != nullptr or runtime->get_dry_run(), "Send replay requires captured destination rows");
     }
-    const auto sender_template_args = (optimize_send or send_replay or send_offset != 0)
-        ? std::format(", {}, {}, {}", send_offset, send_replay, optimize_send) : "";
+    const auto sender_template_args = (interleave_rows or grouped_quant or send_replay or send_offset != 0)
+        ? std::format(", {}, {}, {}, {}", send_offset, send_replay, interleave_rows, grouped_quant) : "";
     const auto code = std::format(R"(
 #include <deep_gemm/mega_moe.hpp>
 
