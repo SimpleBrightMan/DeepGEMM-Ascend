@@ -209,6 +209,18 @@ python3 scripts/report_ep64_combine.py
 
 终端会打印 `ep64_logs/reports/` 下本次 TXT 文件的路径和字节数。按文件编号复制到评论即可，每份最多 60,000 字节，最多三份。
 
+#### BS256 Combine 发送核与目标卡的对照
+
+在 node0 的共享 checkout 中运行以下命令。启动器构建本次需要的原生扩展，使用 balanced 路由，并自动采集无打点的 kernel 样本和 Timer v6 流水。
+
+```bash
+SEND_AB=1 SKIP_BUILD=0 bash scripts/run_ep64_fp8_combine.sh
+```
+
+共运行八组，组合为 BF16 / MXFP8、真实发送 / UB 重放、发送行归属偏移 0 / 16。偏移 16 让物理核 `c` 接手原来属于 `(c + 16) % 32` 的行。真实发送另对同一格式的两个偏移逐 rank 校验 BF16 输出的原始位。重放使用首次 BF16 真实采集保存的 1,536 条实际 `(peer, slot)` 地址，每个发送核在 UB 中预置一行合成载荷。重放发送窗口仍包含 GMM2 块就绪后的标量调度、MTE3 发射和块尾等待。重放的整核耗时仅用于诊断。
+
+结果位于本次 `ep64_logs/<时间戳>/`。终端和 `summary_node0_*.log` 给出八组结果。`send_ab/per_core.csv` 保留每个 rank、每个物理核的六段耗时、六段之和及本 rank 的发送跨度。比较重放的两个偏移时，`r0groupA`、`r0groupB` 始终指 Rank 0 的同两组物理核，`A/Btarget` 显示它们对应的目标机内卡号。高耗时随目标组互换，支持进一步检查 peer 写入路径；高耗时留在原物理核，优先检查本核的发射和等待。各组原始 CSV、JSON、msprof 样本及 worker 日志均保存在对应的 `send_ab/<格式>_<real或replay>_offset<偏移>/nodeN/` 下。
+
 #### 在主节点一键测真实 EP64 MegaMoE
 
 在第一台机器 `141.61.54.180` 上启动。其余七台按脚本中的 IP 顺序分配节点 rank。

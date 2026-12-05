@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Launch from the node0 host. All containers see the same checkout and results.
+# SEND_AB=1 collects BS256 real/replay sender traces with row-owner offsets 0 and 16.
 set -eo pipefail
 
 nodes=(141.61.54.180 141.61.54.176 141.61.54.172 141.61.54.168
@@ -10,11 +11,18 @@ container=${CONTAINER_NAME:-deepep_test}
 cann=${CANN_ENV:-/usr/local/Ascend/cann-9.3.0.P257/set_env.sh}
 python=${PY_BIN:-/usr/local/python3.12.13/bin/python}
 base_port=${BASE_PORT:-29600}
-timer=${ENABLE_TIMER:-0}
+send_ab=${SEND_AB:-0}
+timer=${ENABLE_TIMER:-$send_ab}
 skip_build=${SKIP_BUILD:-0}  # Set to 1 to reuse the shared checkout's native _C extension.
 sync=${PROFILE_SYNC:-${DG_LL_COMBINE_PROFILE_SYNC:-0}}
 routing=${ROUTING:-balanced}
-read -ra batches <<< "${BS_LIST:-64 256 1024}"
+if [[ $send_ab == 1 ]]; then
+    num_variants=8
+    read -ra batches <<< "${BS_LIST:-256}"
+else
+    num_variants=2
+    read -ra batches <<< "${BS_LIST:-64 256 1024}"
+fi
 
 load_env() {
     export http_proxy=http://141.1.171.5:55667 https_proxy=http://141.1.171.5:55667
@@ -33,7 +41,8 @@ run_container() {
     shift
     printf -v inner '%q ' env "REPO_DIR=$repo" "LOG_DIR=$logs" "CANN_ENV=$cann" "PY_BIN=$python" \
         "BASE_PORT=$base_port" "BS_LIST=${batches[*]}" "ROUTING=$routing" \
-        "ENABLE_TIMER=$timer" "PROFILE_SYNC=$sync" "SKIP_BUILD=$skip_build" bash "$repo/scripts/run_ep64_fp8_combine.sh" "$@"
+        "ENABLE_TIMER=$timer" "PROFILE_SYNC=$sync" "SKIP_BUILD=$skip_build" "SEND_AB=$send_ab" \
+        bash "$repo/scripts/run_ep64_fp8_combine.sh" "$@"
     printf -v remote 'docker exec %q bash -lc %q' "$container" "$inner"
     ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=no "${nodes[node]}" "$remote"
 }
@@ -49,7 +58,10 @@ build_extension() {
         export CXX="$toolchain-g++" CC="${CC:-$toolchain-gcc}"
         if [[ -f /usr/include/elfutils/libdwfl.h ]]; then export CPATH="${CPATH:+$CPATH:}/usr/include"; fi
     fi
-    DG_SKIP_BUILD=0 DG_USE_LOCAL_VERSION=0 "$python" setup.py build_ext --inplace
+    local -a build_args=(build_ext --inplace)
+    # The new host bindings live in headers. Non-Ninja builds may otherwise reuse the old extension.
+    if [[ $send_ab == 1 ]]; then build_args+=(--force); fi
+    DG_SKIP_BUILD=0 DG_USE_LOCAL_VERSION=0 "$python" setup.py "${build_args[@]}"
 }
 
 prepare_extension() {
@@ -66,6 +78,46 @@ prepare_extension() {
         echo "Could not load _C from $repo/deep_gemm. Use SKIP_BUILD=0 to build it on node0." >&2
         return 1
     }
+    if [[ $send_ab == 1 ]]; then
+        "$python" -c 'from deep_gemm._C import _get_mega_moe_send_routes, _set_mega_moe_replay_routes' || {
+            echo "SEND_AB requires the send-route bindings. Rebuild the current checkout with SKIP_BUILD=0." >&2
+            return 1
+        }
+    fi
+}
+
+run_case() {
+    local node=$1 ts=$2 mode=$3 kind=$4 offset=$5 port=$6
+    local tag="node${node}_${ts}" dir="$logs/$ts" logfile
+    local -a options=(--num-processes 8 --hidden 5120 --intermediate-hidden 2304 --num-experts 384
+                      --num-topk 6 --num-shared-experts 1 --activation-clamp 10 --low-latency 1 --skip-baseline
+                      --routing "$routing" --num-tokens "${batches[@]}" --output-tag "$tag")
+    export MASTER_PORT="$port" DG_MEGA_MOE_LL_COMBINE="$mode" DG_LL_COMBINE_PROFILE_SYNC="$sync"
+    export DG_LL_FP8_COMBINE=0 DG_LL_COMBINE_SEND_REPLAY=0 DG_LL_COMBINE_SEND_OFFSET="$offset"
+    if [[ $mode == mxfp8 ]]; then export DG_LL_FP8_COMBINE=1; fi
+    if [[ $send_ab == 1 ]]; then
+        local root="$dir/send_ab" variant="${mode}_${kind}_offset${offset}"
+        local out="$root/$variant/node$node"
+        mkdir -p "$out"
+        options+=(--send-ab --samples-dir "$out/samples" --timer-dir "$out/timer")
+        if [[ $kind == replay ]]; then
+            export DG_LL_COMBINE_SEND_REPLAY=1
+            options+=(--send-ab-reference-dir "$root/bf16_real_offset0/node$node/timer")
+        elif [[ $offset == 16 ]]; then
+            options+=(--send-ab-reference-dir "$root/${mode}_real_offset0/node$node/timer")
+        fi
+        logfile="$out/worker.log"
+        echo "SEND_AB $variant node$node port=$port"
+    else
+        options+=(--samples-dir "$dir/${mode}_samples_$tag")
+        if [[ $timer == 1 ]]; then options+=(--timer-dir "$dir/${mode}_timer_$tag"); fi
+        logfile="$dir/${mode}_$tag.log"
+    fi
+    if [[ $node == 0 ]]; then
+        "$python" -u tests/test_mega_moe.py "${options[@]}" 2>&1 | tee "$logfile"
+    else
+        "$python" -u tests/test_mega_moe.py "${options[@]}" > "$logfile" 2>&1
+    fi
 }
 
 worker() {
@@ -86,30 +138,30 @@ worker() {
         export CPLUS_INCLUDE_PATH="$shim${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
     fi
 
-    local mode tag="node${node}_${ts}" dir="$logs/$ts" opt logfile
-    local -a options
-    mkdir -p "$dir"
+    mkdir -p "$logs/$ts"
+    if [[ $send_ab == 0 ]]; then
+        run_case "$node" "$ts" bf16 real 0 "$base_port"
+        sleep 5
+        run_case "$node" "$ts" mxfp8 real 0 "$((base_port + 1))"
+        return
+    fi
+    local mode kind offset port=$base_port
     for mode in bf16 mxfp8; do
-        opt=0
-        if [[ $mode == mxfp8 ]]; then sleep 5; opt=1; fi
-        export MASTER_PORT=$((base_port + opt)) DG_MEGA_MOE_LL_COMBINE="$mode" DG_LL_FP8_COMBINE="$opt"
-        export DG_LL_COMBINE_PROFILE_SYNC="$sync"
-        options=(--num-processes 8 --hidden 5120 --intermediate-hidden 2304 --num-experts 384
-                 --num-topk 6 --num-shared-experts 1 --activation-clamp 10 --low-latency 1 --skip-baseline
-                 --routing "$routing" --num-tokens "${batches[@]}" --output-tag "$tag"
-                 --samples-dir "$dir/${mode}_samples_$tag")
-        if [[ $timer == 1 ]]; then options+=(--timer-dir "$dir/${mode}_timer_$tag"); fi
-        logfile="$dir/${mode}_$tag.log"
-        if [[ $node == 0 ]]; then
-            "$python" -u tests/test_mega_moe.py "${options[@]}" 2>&1 | tee "$logfile"
-        else
-            "$python" -u tests/test_mega_moe.py "${options[@]}" > "$logfile" 2>&1
-        fi
+        for kind in real replay; do
+            for offset in 0 16; do
+                run_case "$node" "$ts" "$mode" "$kind" "$offset" "$port"
+                port=$((port + 1))
+            done
+        done
     done
 }
 
 summarize() {
     local ts=$1
+    if [[ $send_ab == 1 ]]; then
+        "$python" "$repo/scripts/report_ep64_send_ab.py" "$logs/$ts/send_ab"
+        return
+    fi
     "$python" - "$logs/$ts" "$ts" "${batches[@]}" <<'PY'
 from pathlib import Path
 import math
@@ -148,7 +200,16 @@ for bs in batches:
 PY
 }
 
-[[ $skip_build =~ ^[01]$ ]] || { echo 'SKIP_BUILD must be 0 or 1' >&2; exit 2; }
+[[ $skip_build =~ ^[01]$ && $send_ab =~ ^[01]$ && $timer =~ ^[01]$ && $sync =~ ^[01]$ ]] || {
+    echo 'SKIP_BUILD, SEND_AB, ENABLE_TIMER and PROFILE_SYNC must be 0 or 1' >&2; exit 2;
+}
+if [[ $send_ab == 1 && ( ${batches[*]} != 256 || $routing != balanced || $timer != 1 ) ]]; then
+    echo 'SEND_AB=1 requires BS_LIST=256, ROUTING=balanced and ENABLE_TIMER=1 (defaults in SEND_AB mode)' >&2
+    exit 2
+fi
+[[ $base_port =~ ^[1-9][0-9]{0,4}$ && $((base_port + num_variants - 1)) -le 65535 ]] || {
+    echo 'BASE_PORT must leave two consecutive ports available, or eight for SEND_AB=1' >&2; exit 2;
+}
 case ${1:-} in
     --build) prepare_extension; exit ;;
     --worker) worker "$2" "$3"; exit ;;
@@ -156,7 +217,6 @@ case ${1:-} in
     '') ;;
     *) echo "Usage: bash $0" >&2; exit 2 ;;
 esac
-[[ $base_port =~ ^[1-9][0-9]{0,4}$ && $base_port -lt 65535 && $timer =~ ^[01]$ && $sync =~ ^[01]$ ]] || exit 2
 ts=$(date +%Y%m%d_%H%M%S_%N)
 mkdir -p "$logs"
 mkdir "$logs/$ts"

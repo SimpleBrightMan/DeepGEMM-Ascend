@@ -355,6 +355,17 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None, sample_csv=Non
 
 def test(local_rank, args):
     rank, num_ranks, group = init_dist(local_rank, args.num_processes)
+    reference = None
+    if args.send_ab:
+        from ep64_send_ab import check_on_all_ranks, load_reference, record_real_capture
+        if num_ranks != 64:
+            raise ValueError('The BS256 send experiment requires 64 ranks')
+        mode = os.environ['DG_MEGA_MOE_LL_COMBINE']
+        offset = int(os.getenv('DG_LL_COMBINE_SEND_OFFSET', '0'))
+        replay = os.getenv('DG_LL_COMBINE_SEND_REPLAY', '0') == '1'
+        if args.send_ab_reference_dir:
+            reference = check_on_all_ranks(group, load_reference, args.send_ab_reference_dir, rank,
+                                           'bf16' if replay else mode)
 
     def buffer_key(config):
         (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = config
@@ -367,6 +378,9 @@ def test(local_rank, args):
     (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = max(args.configs, key=buffer_key)
     base = deep_gemm.SymmBuffer(group, experts, max(tokens, 1) if capacity is None else capacity,
                                 topk, hidden, intermediate, num_shared_experts=shared)
+    if args.send_ab and replay:
+        routes = torch.tensor(reference['route_words'], dtype=torch.int32, device='cpu')
+        deep_gemm._C._set_mega_moe_replay_routes(base.handle, routes)
     timer = allocate_timer(base.buffer.device) if args.timer_dir is not None else None
     case_width = len(str(len(args.configs)))
     case_idx = 0
@@ -436,6 +450,9 @@ def test(local_rank, args):
                     # The copy waits for the kernel on this worker's current stream.
                     trace_dir = args.timer_dir / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}'
                     count = export_trace(timer.cpu().numpy(), trace_dir, rank=rank, file_tag=args.output_tag)
+                    if args.send_ab and not replay:
+                        check_on_all_ranks(group, record_real_capture, case, args.timer_dir, rank,
+                                           mode, offset, reference)
                     print(f'rank {rank}: {count} timer events in {trace_dir}', flush=True)
                     dist.barrier(group)
         finally:
@@ -481,6 +498,8 @@ if __name__ == '__main__':
                         help='warm up 10 timer-on forwards per case, then export the 11th to rank-local CSV and JSON')
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
+    parser.add_argument('--send-ab', action='store_true', help='collect the EP64 BS256 sender experiment')
+    parser.add_argument('--send-ab-reference-dir', type=Path, help='timer directory from an offset-0 real capture')
     args = parser.parse_args()
     if args.output_tag and not all(c.isalnum() or c in '-_' for c in args.output_tag):
         parser.error('--output-tag accepts letters, digits, underscores and hyphens')
@@ -499,6 +518,20 @@ if __name__ == '__main__':
                     for shared, shape, experts, topk, tokens, capacity, clamp in product(
                         args.num_shared_experts, shapes, args.num_experts, args.num_topk, args.num_tokens,
                         args.num_max_tokens_per_rank, args.activation_clamp)]
+
+    offset = os.getenv('DG_LL_COMBINE_SEND_OFFSET', '0')
+    replay = os.getenv('DG_LL_COMBINE_SEND_REPLAY', '0')
+    if args.send_ab:
+        if (args.configs != [((5120, 2304), 384, 6, 256, 1, None, 10.0)] or args.routing != 'balanced'
+                or args.low_latency is not True or args.rms_norm or args.out_dtype != 'bfloat16'
+                or args.num_processes != 8 or args.timer_dir is None or not args.skip_baseline):
+            parser.error('--send-ab requires the balanced LL BS256 configuration in run_ep64_fp8_combine.sh')
+        if (os.getenv('DG_MEGA_MOE_LL_COMBINE') not in ('bf16', 'mxfp8') or offset not in ('0', '16')
+                or (os.getenv('DG_MEGA_MOE_LL_COMBINE') == 'mxfp8' and os.getenv('DG_LL_FP8_COMBINE') != '1')
+                or replay not in ('0', '1') or bool(args.send_ab_reference_dir) != (replay == '1' or offset == '16')):
+            parser.error('Invalid --send-ab mode, offset or reference directory')
+    elif args.send_ab_reference_dir or replay != '0' or offset != '0':
+        parser.error('Sender diagnostic controls require --send-ab')
 
     print(f'Initializing {args.num_processes} ranks; {len(args.configs)} cases', flush=True)
     torch.multiprocessing.spawn(test, args=(args,), nprocs=args.num_processes)
