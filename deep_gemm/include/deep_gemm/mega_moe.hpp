@@ -86,6 +86,7 @@ constexpr uint32_t kNumCommRowsPerStep = 2;
 constexpr uint32_t kNumPushStages = 32, kNumPushStagesWithEarlyReduce = 3;
 constexpr PipeEvent<PIPE_MTE2, PIPE_MTE3> kPullFull{0};
 constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kPullEmpty{0};
+constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kTailPushUBFree{kNumPullStages};
 // Peer-offset loads consumed by Scalar
 constexpr PipeEvent<PIPE_MTE2, PIPE_S> kPeerOffsetsFull{0};
 constexpr uint32_t kNumMxPushStages = 4;
@@ -911,6 +912,15 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr uint32_t kStageLimit = (kMxFp8 and not kInplacePush) ? kNumMxPushStages : kNumPushStages;
     constexpr uint32_t num_push_stages = kLowLatency ?
         (num_push_stages_in_ub < kStageLimit ? num_push_stages_in_ub : kStageLimit) : kNumPushStagesWithEarlyReduce;
+    // Append whole rows from the retired FIX/SwiGLU/pull region. Existing BufferIDs
+    // keep their UB addresses, including sends issued before the handoff.
+    constexpr ub_ptr<bfloat16_t> ub_tail_push(1, kPushBF16Elements);
+    constexpr uint32_t free_low_stages = ub_offsets.addr / ub_tail_push.size_per_stage();
+    constexpr uint32_t free_buffer_ids = kNumPushStages - num_push_stages;
+    constexpr uint32_t extra_stages = kLowLatency and kInplacePush ?
+        (free_low_stages < free_buffer_ids ? free_low_stages : free_buffer_ids) : 0;
+    constexpr uint32_t tail_push_stages = num_push_stages + extra_stages;
+    static_assert(ub_tail_push.offset(extra_stages) <= ub_offsets.addr and tail_push_stages <= kNumPushStages);
     if constexpr (kMxFp8 and not kInplacePush) {
         notify<PIPE_MTE3, PIPE_V, num_push_stages>(kMxPushEmpty);
         notify<PIPE_V, PIPE_MTE2, num_push_stages>(kMxPushInputFree);
@@ -1099,6 +1109,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         uint32_t swiglu_trace = 0;  // A tile can span multiple visits to advance_epilogue.
     };
     EpilogueState epi{};
+    // The scheduler assigns shared then routed Linear1 tasks cyclically within
+    // each domain. Advance only after the last SwiGLU store for the tile is queued.
+    uint32_t next_linear1_task = core_idx % kNumAICoresPerDomain;
+    uint32_t linear1_task_end = 0;
 
     // Process Linear1 rows or wait for Linear2 stores
     const auto advance_epilogue = [&](bool routed_push_submitted) __aicore__ -> void {
@@ -1111,6 +1125,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             asc_load_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx)) == layout::kMetadataComplete) {
             asc_sync_data_barrier(DSB_DDR);
             num_routed_m_blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;
+            if constexpr (extra_stages > 0)
+                linear1_task_end = num_shared_m_blocks * (kConfig.get_num_shared_linear1_n_blocks() / kNumLocalityDomains) +
+                                   num_routed_m_blocks * (kConfig.get_num_linear1_n_blocks() / kNumLocalityDomains);
             metadata_ready = true;
         }
         if (epi.phase == sched::BlockPhase::kNone or epi.phase == sched::BlockPhase::kDone)
@@ -1213,6 +1230,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
         // Shared Linear2 counts each active core once in slot 0
         if (is_linear1) {
+            if constexpr (extra_stages > 0)
+                next_linear1_task += kNumAICoresPerDomain;
             publish_block_progress(layout::kLinear1Ready, (is_shared ? 0 : num_shared_m_blocks) + pool_block_idx);
         } else if (not is_shared) {
             publish_block_progress(layout::kLinear2Ready, num_shared_m_blocks + pool_block_idx);
@@ -1234,6 +1253,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         uint32_t valid_m;
     };
     CombinePushState push{.m_idx_in_block = core_idx};
+    uint32_t push_stages = num_push_stages;
 
     // Return routed Linear2 outputs through the same peer slot in each wire format.
     const auto advance_combine_push = [&]() __aicore__ {
@@ -1258,14 +1278,20 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         const auto src_metadata_base = kWorkspace.routed.src_metadata.get_ptr(buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M);
         const auto src_block = routed_output + kConfig.get_ring_m_idx(pool_block_idx) * kConfig.hidden;
 
-        for (uint32_t step_idx = 0; step_idx < (kLowLatency ? 1u : kNumCommRowsPerStep) and push.m_idx_in_block < push.valid_m; ++ step_idx) {
+        // In the tail, submit all locally owned rows of this ready block before
+        // polling FIX again. Never wait here for a later block to become ready.
+        const uint32_t rows_per_step = push_stages > num_push_stages ? ceil_div(BLOCK_M, kNumAICores) :
+            (kLowLatency ? 1u : kNumCommRowsPerStep);
+        for (uint32_t step_idx = 0; step_idx < rows_per_step and push.m_idx_in_block < push.valid_m; ++ step_idx) {
             // Logical progress stays monotonic for yields, retirement and the block timer.
             // Both the payload and its routing metadata use the same physical row.
             const uint32_t m_idx_in_block = kStaggerSend ? push.send_rows.take(core_idx, push.valid_m) : push.m_idx_in_block;
             push.m_idx_in_block += kNumAICores;
             const uint32_t stage_idx = push.stage_idx;
-            if (++ push.stage_idx == num_push_stages)
+            if (++ push.stage_idx == push_stages)
                 push.stage_idx = 0;
+            const auto ub_row = extra_stages > 0 and stage_idx >= num_push_stages ?
+                ub_tail_push[stage_idx - num_push_stages] : ub_push_token[stage_idx];
             const uint32_t combine_metadata = asc_load_dev(src_metadata_base + m_idx_in_block);
             const uint32_t combine_m_idx = combine_metadata & 0x00ffffffu;
             const auto src = src_block + m_idx_in_block * kConfig.hidden;
@@ -1274,7 +1300,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if constexpr (kMxFp8 and not kInplacePush)
                 wait<PIPE_V, PIPE_MTE2>(kMxPushInputFree, stage_idx);
             asc_lock(PIPE_MTE2, stage_idx);
-            copy_gm_to_ub(ub_push_token[stage_idx].ptr(), src, 1, kConfig.hidden,
+            copy_gm_to_ub(ub_row.ptr(), src, 1, kConfig.hidden,
                           kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
             asc_unlock(PIPE_MTE2, stage_idx);
 
@@ -1285,10 +1311,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
             if constexpr (kInplacePush) {
                 constexpr ub_ptr<uint8_t> ub_push_scale_scratch(1, layout::kCombineScaleScratchBytes, kCombineScaleScratchAddr);
-                const auto packed = ub_push_token[stage_idx].template ptr<uint8_t>();
+                const auto packed = ub_row.template ptr<uint8_t>();
                 asc_lock(PIPE_V, stage_idx);
                 vf_quantize_combine_row<kConfig.hidden, true>(
-                    ub_push_token[stage_idx].ptr(), packed, ub_push_scale_scratch.ptr());
+                    ub_row.ptr(), packed, ub_push_scale_scratch.ptr());
                 asc_unlock(PIPE_V, stage_idx);
 
                 asc_lock(PIPE_MTE3, stage_idx);
@@ -1296,12 +1322,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                               kMxBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
                 asc_unlock(PIPE_MTE3, stage_idx);
             } else if constexpr (kMxFp8) {
-                const auto packed = ub_push_token[stage_idx].template ptr<uint8_t>() +
+                const auto packed = ub_row.template ptr<uint8_t>() +
                     kConfig.hidden * sizeof(bfloat16_t);
                 wait<PIPE_MTE3, PIPE_V>(kMxPushEmpty, stage_idx);
                 notify<PIPE_MTE2, PIPE_V>(kMxPushInputReady);
                 wait<PIPE_MTE2, PIPE_V>(kMxPushInputReady);
-                vf_quantize_combine_row<kConfig.hidden, false>(ub_push_token[stage_idx].ptr(), packed);
+                vf_quantize_combine_row<kConfig.hidden, false>(ub_row.ptr(), packed);
                 notify<PIPE_V, PIPE_MTE2>(kMxPushInputFree, stage_idx);
                 notify<PIPE_V, PIPE_MTE3>(kMxPushReady);
                 wait<PIPE_V, PIPE_MTE3>(kMxPushReady);
@@ -1312,7 +1338,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 // HalfBFloat16 is a traffic-only benchmark. The original receiver still reads a full row.
                 constexpr uint32_t kElements = kConfig.hidden / (kWireFormat == CombineWireFormat::HalfBFloat16 ? 2 : 1);
                 asc_lock(PIPE_MTE3, stage_idx);
-                copy_ub_to_gm(dst, ub_push_token[stage_idx].ptr(), 1, kElements, kElements * sizeof(bfloat16_t),
+                copy_ub_to_gm(dst, ub_row.ptr(), 1, kElements, kElements * sizeof(bfloat16_t),
                               asc_store_l2_cache_mode::NOTALLOC_CLEAN);
                 asc_unlock(PIPE_MTE3, stage_idx);
             }
@@ -1373,6 +1399,17 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         // Prefix-ready experts can fill the first compute wave before metadata fully retires.
         if (not pull_finished and (metadata_ready or (kLowLatency and pull.pool_block_idx < num_first_wave_blocks)))
             advance_dispatch_pull();
+        if constexpr (extra_stages > 0) {
+            if (push_stages == num_push_stages and pull_finished and next_linear1_task >= linear1_task_end and
+                push.pool_block_idx < num_routed_m_blocks) {
+                // Both former users finish on MTE3. Order the first new MTE2
+                // write after their stores even when the pipeline timer is off.
+                notify<PIPE_MTE3, PIPE_MTE2>(kTailPushUBFree);
+                wait<PIPE_MTE3, PIPE_MTE2>(kTailPushUBFree);
+                push.stage_idx = num_push_stages;
+                push_stages = tail_push_stages;
+            }
+        }
         if (metadata_ready)
             advance_combine_push();
         // Return epilogue credits and submit sends before spending the remaining turn on reduction

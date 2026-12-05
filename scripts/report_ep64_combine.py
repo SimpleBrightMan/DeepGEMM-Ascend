@@ -188,6 +188,7 @@ def read_rank(path, rank):
             if mask & (1 << core):
                 raise ValueError(f'Duplicate sender block {block} on core {core}')
             blocks[block] = mask | (1 << core), min(first, start), max(last, end)
+            ranges[core]['send_blocks'].append((start, end))
         if lane == 'AIV1' and family != KERNEL:
             group = 'parent' if family in (SEND, REDUCE) else 'wait' if family.endswith('_WAIT') else 'other'
             ranges[core][group].append((start, end))
@@ -210,6 +211,13 @@ def read_rank(path, rank):
             metrics.update(wall=wall, waits=length(wait))
         if block_capture:
             metrics['send_block'] = lanes[c, 'AIV1'].get(BLOCK, (0, 0))[1]
+            aiv1 = lanes[c, 'AIV1']
+            last_work = max((aiv1[f][3] for f in ('AIV_DISPATCH_BLOCK', 'AIV_SWIGLU_TILE', 'AIV_SHARED_SWIGLU_TILE')
+                             if f in aiv1), default=None)
+            if last_work is not None and groups['send_blocks']:
+                metrics['tail_to_last_send'] = max(0, aiv1[BLOCK][3] - last_work)
+                metrics['tail_send_windows'] = sum(max(0, end - max(start, last_work))
+                                                   for start, end in groups['send_blocks'])
         else:
             parent = merged(groups['parent'])
             metrics.update(parent=length(parent), send_issue=lanes[c, 'AIV1'].get(SEND, (0, 0))[1])
@@ -457,6 +465,8 @@ def analyze(bs, traces, samples, directory, run):
         'post_send',
         'block_span',
         'post_block',
+        'tail_to_last_send',
+        'tail_send_windows',
     ):
         if not comparison:
             vals = [
@@ -487,6 +497,9 @@ def analyze(bs, traces, samples, directory, run):
         ]
         out.append(f'{metric} {len(pairs)} ' + ' '.join(map(fmt, values)))
 
+    if any('tail_to_last_send' in lane(mode, r, c, 'metrics') for mode in modes for r, c in keys):
+        out.append('Tail starts at the last recorded dispatch or routed/shared SwiGLU completion on the same AIV1. '
+                   'tail_to_last_send is elapsed time; tail_send_windows sums only the portions inside sender M-block windows.')
     out.append(
         'FAMILIES by lane. Each mode: observed calls / mean us per lane / mean ns per call / p95 us per lane; dash=absent.'
     )

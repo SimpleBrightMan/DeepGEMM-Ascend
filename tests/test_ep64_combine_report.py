@@ -75,6 +75,26 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(m['post_send'], 400)
             self.assertEqual(lanes[1, 'metrics']['uncovered'], 1000)
 
+    def test_tail_windows_clip_at_last_local_work_and_exclude_gaps(self):
+        with TemporaryDirectory() as d:
+            path = Path(d) / 'trace.csv'
+            with path.open('w', newline='') as stream:
+                w = csv.writer(stream)
+                w.writerow(('rank', 'core', 'lane', 'family', 'start_cycle', 'end_cycle', 'pool_m_block'))
+                for core in range(32):
+                    for lane in report.LANES:
+                        w.writerow((0, core, lane, report.KERNEL, 0, 900, ''))
+                for core, last_work in enumerate(('AIV_SHARED_SWIGLU_TILE', 'AIV_SWIGLU_TILE', 'AIV_DISPATCH_BLOCK')):
+                    for family in ('AIV_DISPATCH_BLOCK', 'AIV_SWIGLU_TILE', 'AIV_SHARED_SWIGLU_TILE'):
+                        w.writerow((0, core, 'AIV1', family, 50, 400 if family == last_work else 100, ''))
+                    w.writerow((0, core, 'AIV1', report.BLOCK, 200, 500, 0))
+                    w.writerow((0, core, 'AIV1', report.BLOCK, 700, 800, 1))
+            lanes, _, _ = report.read_rank(path, 0)
+            for core in range(3):
+                self.assertEqual(lanes[core, 'metrics']['tail_to_last_send'], 400)
+                self.assertEqual(lanes[core, 'metrics']['tail_send_windows'], 200)
+            self.assertNotIn('tail_to_last_send', lanes[3, 'metrics'])
+
     def test_filtered_json_and_legacy_track_names(self):
         with TemporaryDirectory() as d:
             path = Path(d) / 'trace.json'
