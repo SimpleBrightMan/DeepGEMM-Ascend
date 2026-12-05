@@ -197,6 +197,16 @@ SKIP_BUILD=1 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
 python3 deep_gemm/mega/timer.py /path/to/rank0000_timer.csv --out-dir /tmp/grouped-traces
 ```
 
+要通过评论回传 BS256 和 BS1024 的性能数据，在能读取共享盘的主机上运行以下命令。脚本只需要 Python 3 标准库。
+
+```bash
+python3 scripts/report_ep64_combine.py
+```
+
+脚本对两个 BS 独立查找最近一次两种格式都包含 64 个 rank 文件的采集。如果只有部分 rank，会列出缺失范围，并在同一次采集的共有 rank 上比较。默认读 `ep64_logs`，也可指定 `--root` 或用 `--run` 固定时间戳。报告优先读完整周期 CSV，只有 JSON 时会注明不可恢复的指标；同一批次的 msprof CSV 用于计算无 kernel 打点的逐轮慢 rank 耗时和极差。
+
+终端会打印 `ep64_logs/reports/` 下本次 TXT 文件的路径和字节数。按文件编号复制到评论即可，每份最多 60,000 字节，最多三份。
+
 #### 在主节点一键测真实 EP64 MegaMoE
 
 在第一台机器 `141.61.54.180` 上启动。其余七台按脚本中的 IP 顺序分配节点 rank。

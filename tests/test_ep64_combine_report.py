@@ -1,0 +1,144 @@
+import csv
+import json
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import report_ep64_combine as report
+
+
+def capture(root, stamp, bs, mode, rank, kind='timer'):
+    node = rank // 8
+    d = root / stamp / f'{mode}_{kind}_node{node}_{stamp}' / f'case001_bs{bs}_shared1'
+    d.mkdir(parents=True, exist_ok=True)
+    label = 'timer' if kind == 'timer' else 'msprof'
+    return d / f'rank{rank:04d}_{label}_node{node}_{stamp}.csv'
+
+
+def write_trace(path, rank):
+    with path.open('w', newline='') as stream:
+        w = csv.writer(stream)
+        w.writerow(('rank', 'core', 'lane', 'family', 'start_cycle', 'end_cycle'))
+        for c in range(32):
+            for lane in report.LANES:
+                w.writerow((rank, c, lane, report.KERNEL, 1000, 2000))
+        for family, a, b in [
+            (report.SEND, 200, 600),
+            (report.REDUCE, 500, 800),
+            ('AIV_COMBINE_QUANT_READY_WAIT', 550, 650),
+            ('AIV_COMBINE_WAIT', 620, 850),
+            ('AIV_SWIGLU_ISSUE', 100, 250),
+        ]:
+            w.writerow((rank, 0, 'AIV1', family, 1000 + a, 1000 + b))
+
+
+class ReportTests(unittest.TestCase):
+    def test_overlapping_waits_and_nested_events(self):
+        with TemporaryDirectory() as d:
+            path = Path(d) / 'trace.csv'
+            write_trace(path, 0)
+            lanes, origin, full = report.read_rank(path, 0)
+            self.assertTrue(full)
+            self.assertEqual(origin, 1000)
+            m = lanes[0, 'metrics']
+            self.assertEqual((m['parent'], m['waits'], m['parent_less_wait'], m['uncovered']), (600, 300, 350, 250))
+            self.assertEqual(m['post_send'], 400)
+            self.assertEqual(lanes[1, 'metrics']['uncovered'], 1000)
+
+    def test_filtered_json_and_legacy_track_names(self):
+        with TemporaryDirectory() as d:
+            path = Path(d) / 'trace.json'
+            for grouped in (True, False):
+                events = []
+                for c in range(32):
+                    pid = c + 200 if grouped else 7
+                    if grouped:
+                        events.append(
+                            dict(
+                                ph='M',
+                                name='process_name',
+                                pid=pid,
+                                tid=0,
+                                args={'name': f'Rank 0007 · AI Core {c:02d}'},
+                            )
+                        )
+                    for i, lane in enumerate(report.LANES):
+                        events.append(
+                            dict(
+                                ph='M',
+                                name='thread_name',
+                                pid=pid,
+                                tid=3 * c + i,
+                                args={'name': lane if grouped else f'{lane} {c:02d}'},
+                            )
+                        )
+                events.append(
+                    dict(ph='X', pid=200 if grouped else 7, tid=2, name=report.SEND + '_0', ts=1.25, dur=0.37)
+                )
+                path.write_text(
+                    json.dumps(dict(metadata={'cycles_per_us': 1000}, traceEvents=events)), encoding='utf-8'
+                )
+                lanes, _, full = report.read_rank(path, 7)
+                self.assertFalse(full)
+                self.assertEqual(lanes[0, 'metrics']['parent'], 370)
+                self.assertNotIn('waits', lanes[0, 'metrics'])
+                self.assertNotIn('uncovered', lanes[0, 'metrics'])
+
+    def test_latest_complete_pair_selected_per_batch(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for bs, stamp in [(256, '20261205_090000'), (1024, '20261205_093000')]:
+                for rank in range(64):
+                    for mode in report.MODES:
+                        capture(root, stamp, bs, mode, rank).write_text('x')
+            recent = '20261205_100000'
+            for mode in report.MODES:
+                capture(root, recent, 256, mode, 0).write_text('x')
+            capture(root, '20261205_110000', 256, 'bf16', 0, 'samples').write_text('x')
+            chosen, seen = report.choose_runs(root, None)
+            self.assertEqual((chosen[256][0], chosen[1024][0]), ('20261205_090000', '20261205_093000'))
+            self.assertEqual(seen[0], (recent, {256: 1, 1024: 0}))
+            forced, _ = report.choose_runs(root, recent)
+            self.assertEqual(forced[256][0], recent)
+
+    def test_single_iteration_range_uses_common_ranks(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stamp = '20261205_090000'
+            for mode in report.MODES:
+                for rank in [0, 1, 2] if mode == 'bf16' else [0, 1]:
+                    p = capture(root, stamp, 256, mode, rank, 'samples')
+                    with p.open('w', newline='') as f:
+                        w = csv.writer(f)
+                        w.writerow(['iteration', 'duration_us'])
+                        for i in range(1, 31):
+                            w.writerow([i, 100 + 10 * ((rank + i) % 2) if rank < 2 else 300])
+            files = report.inventory(
+                {(m, 'samples'): list((root / stamp).glob(m + '_samples_*')) for m in report.MODES}, 'samples'
+            )
+            out = []
+            report.report_samples(out, files, 256, [])
+            self.assertIn('Common ranks=2/64', out[0])
+            self.assertEqual(
+                out[2].split()[1:8], ['105.000', '0.000', '110.000', '110.000', '110.000', '10.000', '10.000']
+            )
+
+    def test_comment_budget(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lines = [str(i) + ' ' + ('x' * 120) for i in range(1200)]
+            report.write_parts(root, '20261205_090000', lines)
+            parts = sorted(root.glob('*/*.txt'))
+            self.assertEqual(len(parts), 3)
+            restored = []
+            for p in parts:
+                data = p.read_bytes()
+                self.assertLessEqual(len(data.replace(b'\n', b'\r\n')), 60000)
+                restored.extend(data.decode('ascii').splitlines()[1:])
+            self.assertEqual(lines, restored)
+
+
+if __name__ == '__main__':
+    unittest.main()
