@@ -47,6 +47,7 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
 struct SymmBuffer {
     torch::Tensor buffer;
     torch::Tensor buffer_offsets;
+    torch::Tensor send_replay_routes;
     std::vector<int64_t> buffer_ptrs;
 
     SymmBuffer(uint32_t rank_idx, uint32_t num_ranks, const std::string& hccl_group_name, int64_t num_bytes) {
@@ -240,6 +241,7 @@ static void fp8_fp4_mega_moe(
         .rms_eps = rms_eps.value_or(0.0f),
         .low_latency = low_latency,
         .timer = timer.has_value() ? timer->data_ptr<int64_t>() : nullptr,
+        .replay_routes = handle.send_replay_routes.defined() ? handle.send_replay_routes.data_ptr<int32_t>() : nullptr,
     });
 }
 
@@ -250,6 +252,29 @@ static void register_apis(py::module_& m) {
              py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"))
         .def_readonly("buffer", &SymmBuffer::buffer)
         .def_readonly("buffer_ptrs", &SymmBuffer::buffer_ptrs);
+    // The diagnostic snapshots the live dispatch table after the measured forward.
+    // Copy only the populated rows, using the same view and progress capacity as the kernel.
+    m.def("_get_mega_moe_send_routes", [](SymmBuffer& handle, uint32_t experts, uint32_t capacity,
+            uint32_t topk, uint32_t hidden, uint32_t intermediate, uint32_t shared, uint32_t rows) {
+        const auto shape = get_workspace(handle.buffer_ptrs.size(), experts, capacity, topk, hidden, intermediate, shared);
+        const auto workspace = handle.get_workspace(shape.config);
+        DJ_HOST_ASSERT(rows <= workspace.config.num_full_pool_rows);
+        return slice_buffer(handle.buffer, workspace.routed.src_metadata.offset, {rows}, torch::kInt32).cpu();
+    });
+    m.def("_set_mega_moe_replay_routes", [](SymmBuffer& handle, const torch::Tensor& routes) {
+        constexpr int64_t rows = 256 * 6;
+        DJ_HOST_ASSERT(handle.buffer_ptrs.size() == 64 and routes.device().is_cpu() and
+                       routes.scalar_type() == torch::kInt32 and routes.dim() == 1 and
+                       routes.size(0) == rows and routes.is_contiguous());
+        const auto words = routes.data_ptr<int32_t>();
+        for (int64_t i = 0; i < rows; ++i) {
+            const auto word = static_cast<uint32_t>(words[i]);
+            DJ_HOST_ASSERT((word >> 24) < 64 and (word & 0x00ffffffu) < rows,
+                           "Invalid EP64 replay destination at row {}", i);
+        }
+        DJ_HOST_ASSERT(not handle.send_replay_routes.defined(), "Replay routes already installed on this buffer");
+        handle.send_replay_routes = routes.to(handle.buffer.device());
+    });
     m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe,
           py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"), py::arg("num_topk"),
           py::arg("hidden"), py::arg("intermediate_hidden"), py::arg("mma_type"), py::arg("activation"),

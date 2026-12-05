@@ -852,14 +852,43 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
     asc_sync_data_barrier(DSB_DDR);
 }
 
+// Prepare one finite, nonuniform wire record outside all measured send blocks.
+// The replay sender reuses this UB stage until its last MTE3 read retires.
+template <uint32_t kHidden, bool kMxFp8>
+__simd_vf__ inline void vf_init_combine_replay_row(__ubuf__ uint32_t* row) {
+    constexpr uint32_t kWords = kHidden * (kMxFp8 ? 1u : 2u) / sizeof(uint32_t);
+    constexpr uint32_t kVectorWords = sizeof(vector_uint32_t) / sizeof(uint32_t);
+    static_assert(kWords % kVectorWords == 0);
+    const auto mask = asc_create_mask_b32(PAT_ALL);
+    vector_uint32_t sequence, variable_bits, fixed_bits, values;
+    asc_arange(reinterpret_cast<vector_int32_t&>(sequence), 0);
+    asc_mul_scalar(sequence, sequence, 0x9e3779b9u, mask);
+    asc_duplicate_scalar(variable_bits, kMxFp8 ? 0xbfbfbfbfu : 0x81ff81ffu);
+    asc_duplicate_scalar(fixed_bits, kMxFp8 ? 0x20202020u : 0x3e003e00u);
+    for (uint32_t offset = 0; offset < kWords; offset += kVectorWords) {
+        asc_and(values, sequence, variable_bits, mask);
+        asc_or(values, values, fixed_bits, mask);
+        asc_storealign(row + offset, values, mask);
+        asc_add_scalar(sequence, sequence, 0x6d2b79f5u, mask);
+    }
+    if constexpr (kMxFp8) {
+        uint32_t scale_words = (layout::combine_mxfp8_row_bytes(kHidden) - kHidden) / sizeof(uint32_t);
+        static_assert((layout::combine_mxfp8_row_bytes(kHidden) - kHidden) <= sizeof(vector_uint32_t));
+        asc_duplicate_scalar(values, 0x807f7e7du);  // E8M0 scales 0.25, 0.5, 1, 2
+        asc_storealign(row + kWords, values, asc_update_mask_b32(scale_words));
+    }
+}
+
 // AIV1: epilogue, dispatch, and combine
 template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, CombineWireFormat kWireFormat,
-          typename rmsnorm_type, bool kTimer, bool kInterleaveRows = false, bool kGroupedQuant = kInterleaveRows>
+          typename rmsnorm_type, bool kTimer, uint32_t kSendOffset, bool kSendReplay,
+          bool kInterleaveRows, bool kGroupedQuant = kInterleaveRows>
 __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                           uint32_t num_tokens, uint32_t rank_idx,
                                           CombineReduceState<kWorkspace>& reduce,
                                           float activation_clamp, uint32_t core_idx, const layout::SymBuffer& sym_buffer,
-                                          __gm__ rmsnorm_type* rms_weight, float rms_eps, PipelineTimer<kTimer>& timer) {
+                                          __gm__ rmsnorm_type* rms_weight, float rms_eps, PipelineTimer<kTimer>& timer,
+                                          __gm__ uint32_t* replay_routes) {
     constexpr auto& kConfig = kWorkspace.config;
     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
     constexpr uint32_t num_first_wave_blocks = ceil_div(kNumAICores, kConfig.get_num_linear1_n_blocks());
@@ -896,7 +925,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr bool kMxFp8 = layout::is_combine_mxfp8(kWireFormat);
     constexpr bool kInplacePush = kWireFormat == CombineWireFormat::MxFp8Optimized and
         layout::supports_inplace_combine(kConfig.hidden);
-    static_assert(not kInterleaveRows or (kLowLatency and kInplacePush and kNumAICores == 32));
+    static_assert(kSendOffset == 0 or (kLowLatency and kSendOffset < kNumAICores));
+    static_assert(not kSendReplay or (kLowLatency and (kWireFormat == CombineWireFormat::BFloat16 or kInplacePush)));
+    static_assert(not kInterleaveRows or (kLowLatency and kInplacePush and not kSendReplay and
+                  kSendOffset == 0 and kNumAICores == 32));
     constexpr uint32_t kMxBytes = layout::combine_mxfp8_row_bytes(kConfig.hidden);
     constexpr uint32_t kPushScratch = (kMxFp8 and not kInplacePush) ? kMxBytes : 0;
     constexpr uint32_t kPushBF16Elements = kConfig.hidden + kPushScratch / sizeof(bfloat16_t);
@@ -927,6 +959,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
 
     const auto routed_output = kWorkspace.routed.output.get_ptr(buffer);
+    if constexpr (kSendReplay) {
+        vf_init_combine_replay_row<kConfig.hidden, kMxFp8>(ub_push_token.template ptr<uint32_t>());
+        notify<PIPE_V, PIPE_MTE3>(kQuantFull);
+        wait<PIPE_V, PIPE_MTE3>(kQuantFull);
+    }
 
     uint32_t num_routed_m_blocks = 0;  // Routed pool only; shared blocks are separate
     bool metadata_ready = false;
@@ -1102,6 +1139,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             asc_load_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx)) == layout::kMetadataComplete) {
             asc_sync_data_barrier(DSB_DDR);
             num_routed_m_blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;
+            if constexpr (kSendReplay) {
+                if (num_routed_m_blocks != kConfig.num_experts / kConfig.num_ranks) {
+                    __asc_aicore::printf("Combine replay requires exactly one routed M-block per local expert\n");
+                    trap();
+                }
+            }
             metadata_ready = true;
         }
         if (epi.phase == sched::BlockPhase::kNone or epi.phase == sched::BlockPhase::kDone)
@@ -1215,27 +1258,35 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         uint32_t m_idx_in_block;
         uint32_t valid_m;
     };
-    CombinePushState push{.m_idx_in_block = core_idx};
+    const uint32_t first_push_row = kSendOffset ? (core_idx + kSendOffset) % kNumAICores : core_idx;
+    CombinePushState push{.m_idx_in_block = first_push_row};
 
     // Return routed Linear2 outputs through the same peer slot in each wire format.
     const auto advance_combine_push = [&]() __aicore__ {
-        if (push.pool_block_idx == num_routed_m_blocks or (push.m_idx_in_block == core_idx and
+        if (push.pool_block_idx == num_routed_m_blocks or (push.m_idx_in_block == first_push_row and
                 not comm::is_block_ready<kWorkspace>(buffer, layout::kLinear2Ready,
                                                     num_shared_m_blocks + push.pool_block_idx,
                                                     kConfig.get_num_linear2_n_blocks())))
             return;
 
         const uint32_t pool_block_idx = push.pool_block_idx;
-        if (push.m_idx_in_block == core_idx) {
+        if (push.m_idx_in_block == first_push_row) {
             // Timestamp this core's first successful ready check, before resolving the expert tail.
             int64_t ready_cycle = 0;
             if constexpr (kTimer)
                 ready_cycle = static_cast<int64_t>(asc_get_system_cycle());
             push.valid_m = push.expert.advance_to(buffer, pool_block_idx);
+            if constexpr (kSendReplay) {
+                if (push.valid_m != BLOCK_M) {
+                    __asc_aicore::printf("Combine replay requires full routed M-blocks\n");
+                    trap();
+                }
+            }
             if constexpr (kTimer)
-                timer.begin_combine_block(pool_block_idx, core_idx < push.valid_m ? ready_cycle : 0);
+                timer.begin_combine_block(pool_block_idx, first_push_row < push.valid_m ? ready_cycle : 0);
         }
-        const auto src_metadata_base = kWorkspace.routed.src_metadata.get_ptr(buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M);
+        const uint64_t block_start = static_cast<uint64_t>(pool_block_idx) * BLOCK_M;
+        const auto src_metadata_base = kSendReplay ? replay_routes + block_start : kWorkspace.routed.src_metadata.get_ptr(buffer, block_start);
         const auto src_block = routed_output + kConfig.get_ring_m_idx(pool_block_idx) * kConfig.hidden;
 
         for (uint32_t step_idx = 0; step_idx < (kLowLatency ? 1u : kNumCommRowsPerStep) and push.m_idx_in_block < push.valid_m; ++ step_idx) {
@@ -1250,32 +1301,36 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 push.stage_idx = 0;
             const uint32_t combine_metadata = asc_load_dev(src_metadata_base + m_idx_in_block);
             const uint32_t combine_m_idx = combine_metadata & 0x00ffffffu;
-            const auto src = src_block + m_idx_in_block * kConfig.hidden;
-
-            // The split-buffer path has a separate credit for its BF16 input.
-            if constexpr (kMxFp8 and not kInplacePush)
-                wait<PIPE_V, PIPE_MTE2>(kMxPushInputFree, stage_idx);
-            asc_lock(PIPE_MTE2, stage_idx);
-            copy_gm_to_ub(ub_push_token[stage_idx].ptr(), src, 1, kConfig.hidden,
-                          kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
-            asc_unlock(PIPE_MTE2, stage_idx);
+            if constexpr (not kSendReplay) {
+                const auto src = src_block + m_idx_in_block * kConfig.hidden;
+                // The split-buffer path has a separate credit for its BF16 input.
+                if constexpr (kMxFp8 and not kInplacePush)
+                    wait<PIPE_V, PIPE_MTE2>(kMxPushInputFree, stage_idx);
+                asc_lock(PIPE_MTE2, stage_idx);
+                copy_gm_to_ub(ub_push_token[stage_idx].ptr(), src, 1, kConfig.hidden,
+                              kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
+                asc_unlock(PIPE_MTE2, stage_idx);
+            }
 
             const uint32_t dst_rank_idx = combine_metadata >> 24;
             const auto dst = layout::SymBuffer::map(
                 kWorkspace.combine_input.get_ptr(buffer, static_cast<uint64_t>(combine_m_idx) * kConfig.hidden),
                 dst_rank_idx, ub_offsets.ptr());
 
-            if constexpr (kInplacePush) {
-                constexpr ub_ptr<uint8_t> ub_push_scale_scratch(1, layout::kCombineScaleScratchBytes, kCombineScaleScratchAddr);
-                const auto packed = ub_push_token[stage_idx].template ptr<uint8_t>();
-                asc_lock(PIPE_V, stage_idx);
-                vf_quantize_combine_row<kConfig.hidden, true, kGroupedQuant>(
-                    ub_push_token[stage_idx].ptr(), packed, ub_push_scale_scratch.ptr());
-                asc_unlock(PIPE_V, stage_idx);
+            if constexpr (kInplacePush or kSendReplay) {
+                const auto packed = ub_push_token[kSendReplay ? 0 : stage_idx].template ptr<uint8_t>();
+                if constexpr (not kSendReplay) {
+                    constexpr ub_ptr<uint8_t> ub_push_scale_scratch(1, layout::kCombineScaleScratchBytes, kCombineScaleScratchAddr);
+                    asc_lock(PIPE_V, stage_idx);
+                    vf_quantize_combine_row<kConfig.hidden, true, kGroupedQuant>(
+                        ub_push_token[stage_idx].ptr(), packed, ub_push_scale_scratch.ptr());
+                    asc_unlock(PIPE_V, stage_idx);
+                }
 
+                constexpr uint32_t bytes = kMxFp8 ? kMxBytes : kConfig.hidden * sizeof(bfloat16_t);
                 asc_lock(PIPE_MTE3, stage_idx);
-                copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(dst), packed, 1, kMxBytes,
-                              kMxBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(dst), packed, 1, bytes,
+                              bytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
                 asc_unlock(PIPE_MTE3, stage_idx);
             } else if constexpr (kMxFp8) {
                 const auto packed = ub_push_token[stage_idx].template ptr<uint8_t>() +
@@ -1302,14 +1357,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
         if (push.m_idx_in_block >= push.valid_m) {
             if constexpr (kTimer) {
-                if (core_idx < push.valid_m) {
+                if (first_push_row < push.valid_m) {
                     // All of this core's stores for the block are queued. Fence only the final one.
                     notify<PIPE_MTE3, PIPE_S>(kCommDone);
                     wait<PIPE_MTE3, PIPE_S>(kCommDone);
                     timer.finish(AIV_COMBINE_BLOCK, pool_block_idx);
                 }
             }
-            push.m_idx_in_block = core_idx;
+            push.m_idx_in_block = first_push_row;
             ++ push.pool_block_idx;
 
             // Enqueue completion publication after this batch's stores, including empty row owners
@@ -1395,16 +1450,19 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
           uint32_t kNumMaxTokensPerRank, uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t, bool kRMSNorm = false,
-          CombineWireFormat kWireFormat = CombineWireFormat::BFloat16, bool kTimer = false,
-          bool kInterleaveRows = false, bool kGroupedQuant = kInterleaveRows>
+          CombineWireFormat kWireFormat = CombineWireFormat::BFloat16, bool kTimer = false, uint32_t kSendOffset = 0,
+          bool kSendReplay = false, bool kInterleaveRows = false, bool kGroupedQuant = kInterleaveRows>
 __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp,
                                             layout::SymBuffer sym_buffer,
-                                            __gm__ rmsnorm_type* rms_weight, float rms_eps, __gm__ int64_t* timer_data,
-                                            uint32_t trace_vector_completion) {
+                                            __gm__ rmsnorm_type* rms_weight_or_replay_routes, float rms_eps,
+                                            __gm__ int64_t* timer_data, uint32_t trace_vector_completion) {
     static constexpr layout::Workspace kWorkspace{
         {kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden}, kNumMaxProgressBlocks};
     constexpr auto& kConfig = kWorkspace.config;
+    static_assert(not kSendReplay or not kRMSNorm);
+    const auto rms_weight = kSendReplay ? nullptr : rms_weight_or_replay_routes;
+    const auto replay_routes = kSendReplay ? reinterpret_cast<__gm__ uint32_t*>(rms_weight_or_replay_routes) : nullptr;
     static_assert(kWorkspace.num_max_progress_blocks >= kConfig.get_num_max_progress_blocks());
 
     static_assert(kConfig.get_num_max_m_blocks() < 0x00ffffffu);
@@ -1488,8 +1546,9 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
             asc_sync_inter_wait(PIPE_V, kCombinePushRetiredID);
     } else {
         // AIV1: epilogue, communication, and early reduction
-        aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kWireFormat, rmsnorm_type, kTimer, kInterleaveRows, kGroupedQuant>(
-            buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps, timer);
+        aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kWireFormat, rmsnorm_type, kTimer,
+                           kSendOffset, kSendReplay, kInterleaveRows, kGroupedQuant>(
+            buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps, timer, replay_routes);
     }
     // Handoff read retirement without waiting for the final output stores.
     asc_sync_block_arrive(PIPE_MTE2, kCleanupReadyID);
