@@ -65,16 +65,20 @@ class TimerTests(unittest.TestCase):
         raw.event(0, 'AIC_SHARED_GMM1_ISSUE', 1500, 2000)
         raw.event(1, 'AIV_GMM1_PROLOGUE_ISSUE', 2000, 3200)
         raw.event(2, 'AIV_SHARED_GMM2_WAIT', 4500, 5000)
+        raw.event(2, 'AIV_SWIGLU_ISSUE', 3200, 3450)
         raw.event(1, 'AIV_COMBINE_RECV_ISSUE', 3500, 3700)
         raw.event(5, 'AIV_COMBINE_PUSH_ISSUE', 4000, 4200)
         with TemporaryDirectory() as directory:
-            self.assertEqual(timer.export_trace(raw, directory, 12, 'node1_example'), 101)
+            self.assertEqual(timer.export_trace(raw, directory, 12, 'node1_example'), 102)
             stem = Path(directory) / 'rank0012_timer_node1_example'
             result = json.loads(stem.with_suffix('.json').read_text(encoding='utf-8'))
             self.assertEqual(result['metadata']['timer_protocol'], timer.TIMER_PROTOCOL_VERSION)
             by_name = {event['name']: event for event in result['traceEvents'] if event['ph'] == 'X'}
-            wait = by_name['AIV_SHARED_GMM2_WAIT_0']
-            self.assertEqual((wait['cat'], wait['ts'], wait['dur']), ('native_wait', 3.5, .5))
+            swiglu = by_name['AIV_SWIGLU_ISSUE_0']
+            self.assertEqual((swiglu['cat'], swiglu['ts'], swiglu['dur']), ('issue', 2.2, .25))
+            self.assertEqual(len(by_name), 5)
+            self.assertNotIn('AIV_SHARED_GMM2_WAIT_0', by_name)
+            self.assertNotIn('KERNEL_TIMING', by_name)
             self.assertEqual(by_name['AIC_SHARED_GMM1_ISSUE_0']['cat'], 'issue')
             metadata = [e for e in result['traceEvents'] if e['ph'] == 'M']
             cores = {e['pid']: e['args']['name'] for e in metadata if e['name'] == 'process_name'}
@@ -82,7 +86,7 @@ class TimerTests(unittest.TestCase):
             self.assertEqual(len(cores), 32)
             for name, core, lane in [
                 ('AIC_SHARED_GMM1_ISSUE_0', 0, 'AIC'), ('AIV_GMM1_PROLOGUE_ISSUE_0', 0, 'AIV0'),
-                ('AIV_SHARED_GMM2_WAIT_0', 0, 'AIV1'), ('AIV_COMBINE_RECV_ISSUE_0', 0, 'Detail · AIV0'),
+                ('AIV_SWIGLU_ISSUE_0', 0, 'AIV1'), ('AIV_COMBINE_RECV_ISSUE_0', 0, 'Detail · AIV0'),
                 ('AIV_COMBINE_PUSH_ISSUE_0', 1, 'Detail · AIV1'),
             ]:
                 event = by_name[name]
@@ -93,12 +97,35 @@ class TimerTests(unittest.TestCase):
                                  for e in metadata if e['pid'] == pid and e['name'] == 'thread_sort_index')
                 self.assertEqual([label for _, label in ordered[:3]], list(timer.LANES))
             dest = Path(directory) / 'regrouped'
-            self.assertEqual(timer.regroup_csv(stem.with_suffix('.csv'), dest), 101)
+            self.assertEqual(timer.regroup_csv(stem.with_suffix('.csv'), dest), 5)
             self.assertEqual(json.loads((dest / stem.with_suffix('.json').name).read_text(encoding='utf-8')), result)
             with stem.with_suffix('.csv').open(newline='') as stream:
                 rows = list(csv.DictReader(stream))
             self.assertIn(('AIV0', '2000', '3200'),
                           {(r['lane'], r['start_cycle'], r['end_cycle']) for r in rows})
+            self.assertIn('AIV_SHARED_GMM2_WAIT', {r['family'] for r in rows})
+
+    def test_wait_only_capture_has_no_slices_or_detail_tracks(self):
+        raw = Raw()
+        for family in timer.FIXED_NAMES:
+            if family.endswith('_WAIT'):
+                lane = 0 if family.startswith('AIC_') else 2
+                slot = lane * timer.COUNTERS_PER_CORE + 2 * timer.FIXED_NAMES.index(family)
+                raw.data[slot], raw.data[slot + 1] = 1200, 1600
+        for family in timer.DYNAMIC_NAMES:
+            if family.endswith('_WAIT'):
+                raw.event(0 if family.startswith('AIC_') else 2, family, 1500, 1600)
+        with TemporaryDirectory() as directory:
+            timer.export_trace(raw, directory)
+            stem = Path(directory) / 'rank0000_timer'
+            result = json.loads(stem.with_suffix('.json').read_text(encoding='utf-8'))
+            self.assertTrue(all(e['ph'] == 'M' for e in result['traceEvents']))
+            lanes = [e['args']['name'] for e in result['traceEvents'] if e['name'] == 'thread_name']
+            self.assertEqual(lanes, list(timer.LANES) * 32)
+            with stem.with_suffix('.csv').open(newline='') as f:
+                families = {row['family'] for row in csv.DictReader(f)}
+            self.assertEqual(families, {'KERNEL_TIMING'} | {f for f in timer.FIXED_NAMES + timer.DYNAMIC_NAMES
+                                                            if f.endswith('_WAIT')})
 
     def test_wrong_protocol_or_truncated_capture_is_rejected(self):
         raw = Raw()

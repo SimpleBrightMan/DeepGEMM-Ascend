@@ -43,12 +43,10 @@ AIV_BOTH = {
 }
 COMBINE_TRACKS = {
     'AIV_COMBINE_LOAD_ISSUE': (1, 'sender load'),
-    'AIV_COMBINE_QUANT_READY_WAIT': (2, 'sender readiness'),
     'AIV_COMBINE_QUANT_ISSUE': (3, 'quantize issue'),
     'AIV_COMBINE_QUANT_VECTOR': (4, 'quantize completion'),
     'AIV_COMBINE_PUSH_ISSUE': (5, 'matrix-row send'),
     'AIV_COMBINE_RECV_ISSUE': (6, 'receiver load'),
-    'AIV_COMBINE_REDUCE_READY_WAIT': (7, 'receiver readiness'),
     'AIV_COMBINE_DEQUANT_REDUCE_ISSUE': (8, 'dequantize/reduce issue'),
     'AIV_COMBINE_REDUCE_VECTOR': (9, 'reduce completion'),
     'AIV_COMBINE_WRITEBACK_ISSUE': (10, 'output writeback'),
@@ -154,9 +152,16 @@ def write_trace_json(events, path, rank):
     with path.open('w', encoding='utf-8') as out:
         # Stream JSON records: don't keep a second full list of Python event objects.
         out.write('{"traceEvents":[')
+        separator = ''
+
+        def write_event(record):
+            nonlocal separator
+            out.write(separator)
+            separator = ','
+            json.dump(record, out, separators=(',', ':'))
+
         def metadata(kind, pid, tid, **args):
-            json.dump(dict(ph='M', name=kind, pid=pid, tid=tid, args=args), out, separators=(',', ':'))
-            out.write(',')
+            write_event(dict(ph='M', name=kind, pid=pid, tid=tid, args=args))
 
         tracks = {(core, lane_index, 0, lane) for core in range(cores) for lane_index, lane in enumerate(LANES)}
         for _, core, lane, family, *_ in events:
@@ -171,16 +176,17 @@ def write_trace_json(events, path, rank):
             pid, tid = track_ids(core, lane_index, slot)
             metadata('thread_name', pid, tid, name=label)
             metadata('thread_sort_index', pid, tid, sort_index=tid - pid - 1)
-        for i, (_, core, lane, family, index, start, end) in enumerate(events):
-            if i:
-                out.write(',')
+        visible_count = 0
+        for _, core, lane, family, index, start, end in events:
+            if family == 'KERNEL_TIMING' or family.endswith('_WAIT'):
+                continue
             name = family if index < 0 else f'{family}_{index}'
             track = COMBINE_TRACKS.get(family, (0, ''))[0]
             pid, tid = track_ids(core, LANES.index(lane), track)
-            json.dump(dict(ph='X', name=name, cat=category(family), pid=pid, tid=tid,
-                           args=dict(event_family=family, lane_iteration=index) if track else {},
-                           ts=(start - origin) / CYCLES_PER_US,
-                           dur=(end - start) / CYCLES_PER_US), out, separators=(',', ':'))
+            write_event(dict(ph='X', name=name, cat=category(family), pid=pid, tid=tid,
+                             args=dict(event_family=family, lane_iteration=index) if track else {},
+                             ts=(start - origin) / CYCLES_PER_US, dur=(end - start) / CYCLES_PER_US))
+            visible_count += 1
         out.write('],"metadata":')
         json.dump(dict(timer_protocol=TIMER_PROTOCOL_VERSION, cycles_per_us=CYCLES_PER_US,
                        rank=rank, origin_cycle=origin, clock='rank-relative; not synchronized across ranks',
@@ -189,6 +195,7 @@ def write_trace_json(events, path, rank):
                        index='sequence within this lane and event family, not a global tile ID'),
                   out, separators=(',', ':'))
         out.write('}\n')
+    return visible_count
 
 
 def regroup_csv(path, out_dir):
@@ -200,8 +207,7 @@ def regroup_csv(path, out_dir):
     if not events or len({event[0] for event in events}) != 1:
         raise ValueError('Expected a nonempty, single-rank timer CSV')
     out_dir.mkdir(parents=True, exist_ok=True)
-    write_trace_json(events, out_dir / path.with_suffix('.json').name, events[0][0])
-    return len(events)
+    return write_trace_json(events, out_dir / path.with_suffix('.json').name, events[0][0])
 
 
 def main():

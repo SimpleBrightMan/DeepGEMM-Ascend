@@ -191,7 +191,7 @@ SKIP_BUILD=1 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
 
 共享盘 `ep64_logs/<时间戳>/` 保存各节点的日志、逐 rank 样本和可选的 trace。汇总先对每个 rank 的 30 次无打点 kernel 求均值，再列出 64 个 rank 均值的平均值和极差（最大减最小）。每个 rank 的 trace JSON 按物理 AI Core 分组，前三行依次是 AIC、AIV0 和 AIV1，下面是本核实际出现的 combine 细分轨道。
 
-已有的 Timer v5 周期 CSV 可以在 CPU 上重新导出为该布局。传入原始 CSV 和输出目录即可。
+流水图隐藏 `KERNEL_TIMING` 和所有 `*_WAIT` 时间条。完整事件及其原始周期保存在 CSV 中。已有的 Timer v5 周期 CSV 可以在 CPU 上重新导出为该布局。
 
 ```bash
 python3 deep_gemm/mega/timer.py /path/to/rank0000_timer.csv --out-dir /tmp/grouped-traces
