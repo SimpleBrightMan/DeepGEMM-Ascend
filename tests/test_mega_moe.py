@@ -330,6 +330,49 @@ def check_send_order(case, *, compile_only=False):
             raise RuntimeError('Linear and staggered MXFP8 outputs are non-finite or differ bitwise on at least one rank')
 
 
+def check_aiv0_quant(case, *, compile_only=False):
+    """Compare the received data, E8M0 scales and output with the whole-row MXFP8 path."""
+    buf = case.buffer
+    key = 'DG_LL_FP8_COMBINE'
+    previous = os.environ.get(key)
+    if not compile_only:
+        rows = buf.handle._mxfp8_received_rows(buf.group.size(), buf.num_experts, buf.num_max_tokens_per_rank,
+                                               buf.num_topk, buf.hidden, buf.intermediate_hidden, buf.num_shared_experts)
+        valid = case.topk_idx.cpu() >= 0
+        payload = buf.hidden + buf.hidden // 32  # H=5120 has exactly 160 scale bytes.
+    samples = []
+    try:
+        for mode in ('0', '1'):
+            os.environ[key] = mode
+            if compile_only:
+                case.run_fused(low_latency=True)
+                continue
+            rows.fill_(0x55 if mode == '0' else 0xaa)
+            torch.npu.synchronize()
+            dist.barrier(buf.group)
+            out = torch.full_like(case.y, float('nan'))
+            case.run_fused(low_latency=True, out=out)
+            received = rows.cpu()[:, :case.y.size(0), :payload].transpose(0, 1)
+            samples.append((received[valid], out.cpu()))
+    finally:
+        if previous is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = previous
+    if compile_only:
+        return
+    (ref, ref_y), (got, got_y) = samples
+    checks = torch.tensor([torch.equal(ref[:, :buf.hidden], got[:, :buf.hidden]),
+                           torch.equal(ref[:, buf.hidden:], got[:, buf.hidden:]),
+                           torch.equal(ref_y.view(torch.uint8), got_y.view(torch.uint8)) and torch.isfinite(got_y).all().item()],
+                          dtype=torch.int32, device=case.y.device)
+    dist.all_reduce(checks, op=dist.ReduceOp.MIN, group=buf.group)
+    if not checks.all().item():
+        raise RuntimeError(f'AIV0 vs AIV1 MXFP8 mismatch (data, scales, output): {checks.tolist()}')
+    if buf.group.rank() == 0:
+        print(f'AIV0 MXFP8 BS{case.y.size(0)}: data, scales and output match on all ranks', flush=True)
+
+
 def benchmark(case, skip_baseline_timing=False, low_latency=None, sample_csv=None):
     sync_before_forward(case.buffer.group)
     profile = partial(bench_msprof, kernel_names='mega_moe_impl', barrier_comm_profiling=True, backend='fast')
@@ -423,6 +466,8 @@ def test(local_rank, args):
             try:
                 for config in configs[local_rank::args.num_processes]:
                     prepare(config[3])
+                    if args.check_aiv0_quant:
+                        check_aiv0_quant(case, compile_only=True)
                     if args.check_send_order:
                         check_send_order(case, compile_only=True)
                     else:
@@ -447,12 +492,17 @@ def test(local_rank, args):
                     if args.low_latency is True:
                         config += f' | first_gmm2_lookahead={deep_gemm._C._mega_moe_ll_first_gmm2_lookahead(num_tokens)}'
                         wire = os.getenv('DG_MEGA_MOE_LL_COMBINE', 'mxfp8')
+                        if wire == 'mxfp8':
+                            aiv0_quant = hidden == 5120 and os.getenv('DG_LL_FP8_COMBINE') == '1'
+                            config += f' | combine_quant={"AIV0" if aiv0_quant else "AIV1"}'
                         stagger = deep_gemm._C._mega_moe_ll_mxfp8_send_stagger(num_tokens, num_ranks, wire)
                         config += f' | send_order={"staggered" if stagger else "linear"}'
                         if args.check_send_order:
                             config += ' | verify_send_order=1'
                     print(f'{config} | ', end='', flush=True)
                 prepare(num_tokens)
+                if args.check_aiv0_quant:
+                    check_aiv0_quant(case)
                 if args.check_send_order:
                     check_send_order(case)
                 if not args.skip_correctness:
@@ -525,10 +575,14 @@ if __name__ == '__main__':
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
     parser.add_argument('--check-send-order', action='store_true', help='compare linear and staggered LL MXFP8 outputs bitwise before profiling')
+    parser.add_argument('--check-aiv0-quant', action='store_true', help='compare AIV0 and whole-row MXFP8 data, scales and output')
     args = parser.parse_args()
     if args.output_tag and not all(c.isalnum() or c in '-_' for c in args.output_tag):
         parser.error('--output-tag accepts letters, digits, underscores and hyphens')
     args.low_latency = None if args.low_latency == 'auto' else args.low_latency == '1'
+    if args.check_aiv0_quant and (args.low_latency is not True or any(h != 5120 for h in args.hidden) or
+                                  os.getenv('DG_MEGA_MOE_LL_COMBINE', 'mxfp8') != 'mxfp8'):
+        parser.error('--check-aiv0-quant requires H=5120, --low-latency 1 and MXFP8 combine')
     if args.check_send_order and (args.low_latency is not True or os.getenv('DG_MEGA_MOE_LL_COMBINE', 'mxfp8') != 'mxfp8'):
         parser.error('--check-send-order requires --low-latency 1 and MXFP8 combine')
     if args.rms_norm and args.rms_eps is None:

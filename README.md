@@ -181,21 +181,24 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 ```bash
 cd /mnt/share/t00953803/DeepGEMM-Ascend
 bash scripts/run_ep64_fp8_combine.sh
-# 另采每个 rank 的 Timer v7 流水
+# 另采每个 rank 的 Timer v9 流水
 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
 # 复用共享盘上已编译的 _C 并采集流水
 SKIP_BUILD=1 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
 ```
 
-本实验分支的 `DG_LL_FIRST_GMM2_LOOKAHEAD` 控制首轮 routed GMM2 之前额外预排的 GMM1 M 块数。默认 `auto` 在 LL 且实际 BS=256 时取 1，其他批量取 2。显式设为 `2` 可测原策略，`1` 可在任意 LL 批量测试提前策略。首轮之后均使用原 lookahead。主机扩展会将选择编码进 JIT 特化；切到此分支首次运行使用 `SKIP_BUILD=0`，之后切换开关可复用同一份 `_C`。节点日志逐 case 打印实际选择。
+H=5120 下，优化 MXFP8 路径由 FIX 将 routed GMM2 的 BF16 切片送至 AIV0。每个 AIV0 保留 3 个 32 KiB 的 FP4 权重槽和 2 个 64 KiB 的 NZ 槽，使用另外 2 个 16 KiB 槽处理 32 行 × 128 列的输出。每行的 4 个 E8M0 scale 按一个对齐的 32 位字写入本地 GM。一个 N-tile 的 data 和 scale 写完后，AIV0 更新该 M 块的就绪计数。20 个 N-tile 到齐后，AIV1 每个 token 发送一次 5,280 B。每个核的 `AIV0_COMBINE_QUANT_TILE` 从提交首个 FIX 等待到该 N-tile 的写回与计数发布完成，区间包含等待时间。
+
+启动脚本默认设置 `DG_LL_FIRST_GMM2_LOOKAHEAD=0`。此值及 `auto` 在每一轮只排入当前 GMM2 波次所需的 GMM1 工作。显式设为 1 或 2 时沿用历史的首轮配置，后续波次额外预排 2 块。
 
 ```bash
-# 两轮均只测优化 MXFP8，改变首轮 lookahead 并采集块级流水。
-BS_LIST="256 1024" DG_LL_FIRST_GMM2_LOOKAHEAD=2 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
-BS_LIST="256 1024" DG_LL_FIRST_GMM2_LOOKAHEAD=auto SKIP_BUILD=1 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
+# 首轮编译并逐字节对照 AIV1 整行 MXFP8 的有效 data、scale 和最终输出，再采流水。
+BS_LIST="256 1024" SKIP_BUILD=0 CHECK_AIV0_QUANT=1 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
+# 无打点性能
+BS_LIST="256 1024" SKIP_BUILD=1 ENABLE_TIMER=0 bash scripts/run_ep64_fp8_combine.sh
 ```
 
-每次运行后用 `scripts/report_ep64_combine.py --run <时间戳>` 固定本轮。比较相同格式的 `first_gmm2_issue`、`block0_send_done`、`all_send_done` 和无 kernel 打点的 64-rank 延迟。用 `BS_LIST=1024 DG_LL_FIRST_GMM2_LOOKAHEAD=1` 可单独验证大批量的调度假设。
+每次运行后用 `scripts/report_ep64_combine.py --run <时间戳>` 固定本轮。对照 `AIV0_COMBINE_QUANT_TILE`、AIV1 的 `send_block`、`all_send_done` 和无 kernel 打点的 64-rank 延迟。
 
 #### BS1024 的 MXFP8 combine 发送错峰
 
@@ -204,8 +207,8 @@ BS_LIST="256 1024" DG_LL_FIRST_GMM2_LOOKAHEAD=auto SKIP_BUILD=1 ENABLE_TIMER=1 b
 `DG_LL_MXFP8_SEND_STAGGER=auto` 默认仅在 LL、EP64、实际 BS1024 的 MXFP8 combine 开启。设为 `0` 使用原顺序，设为 `1` 可在其他多 rank LL MXFP8 用例测试。节点日志对每个 case 打印生效的 `send_order`。以下两轮固定 GMM 调度，分别测 MXFP8 原顺序和错峰顺序。首次运行在 node0 构建本分支的 `_C`，后续切换复用该扩展。
 
 ```bash
-BS_LIST=1024 DG_LL_FIRST_GMM2_LOOKAHEAD=2 DG_LL_MXFP8_SEND_STAGGER=0 SKIP_BUILD=0 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
-BS_LIST=1024 DG_LL_FIRST_GMM2_LOOKAHEAD=2 DG_LL_MXFP8_SEND_STAGGER=1 SKIP_BUILD=1 CHECK_SEND_ORDER=1 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
+BS_LIST=1024 DG_LL_MXFP8_SEND_STAGGER=0 SKIP_BUILD=0 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
+BS_LIST=1024 DG_LL_MXFP8_SEND_STAGGER=1 SKIP_BUILD=1 CHECK_SEND_ORDER=1 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
 ```
 
 `CHECK_SEND_ORDER=1` 在 MXFP8 性能采集前用相同输入各执行一次原顺序和错峰顺序，检查所有 rank 的有限输出逐位一致。它可与 `ROUTING=skew` 一起使用。报告列出 local rank 0–3 和 4–7 的发送块窗口，以及所有本地块写完的 `all_send_done`。用 30 轮无 kernel 打点的最慢 rank P50/P95 判断端到端收益。
@@ -273,7 +276,7 @@ EP64 启动器将主节点显式设置的这三个变量传给所有 worker。�
 
 #### 单机 EP8：采集 Flash EP64 算量模拟的设备侧 timer
 
-设备源码基于官方 `main` 的 `fd5d22d`。此分支采集 v7，解码器兼容 v5/v6，计时缓冲区大小与 v5/v6 相同。
+设备源码基于官方 `main` 的 `fd5d22d`。此分支采集 v9，解码器也支持 v5、v6、v7，各版本计时缓冲区大小相同。
 真实 EP64 共 384 个 routed experts，每 rank 6 个。这里用实际 EP8、48 个 routed experts 保持每 rank 6 个，
 H5120 / I2304 / TopK6；exact balanced 路由下每专家收 BS 条。`shared=1` 是 Flash 配置，`shared=0` 只是附加对照。
 这是单机算量模拟，不是 EP64 通信、拓扑或端到端实测。用 8 张健康独占卡；两版各用独立 JIT 缓存和输出目录。

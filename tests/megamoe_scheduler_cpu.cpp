@@ -69,6 +69,7 @@ int main() {
             for (uint32_t core = 0; core < deep_gemm::kNumAICores; ++core) {
                 const auto base = replay<true,2>(bs,blocks,core);
                 const auto early = replay<true,1>(bs,blocks,core);
+                const auto demand = replay<true,0>(bs,blocks,core);
                 assert((replay<false,1>(bs,blocks,core) == replay<false,2>(bs,blocks,core)));
                 std::vector<Task> routed;
                 for (auto task : early) {
@@ -77,6 +78,11 @@ int main() {
                         routed.push_back(task);
                 }
                 assert((routed == replay<true,1>(bs,blocks,core,true)));  // AIV0 and AIC agree.
+                std::vector<Task> quant_tasks;
+                for (auto task : demand)
+                    if (task.first == Phase::kLinear1 || task.first == Phase::kLinear2)
+                        quant_tasks.push_back(task);
+                assert((quant_tasks == replay<true,0>(bs,blocks,core,true)));
                 for (auto phase : {Phase::kLinear1,Phase::kLinear2,Phase::kSharedLinear1,Phase::kSharedLinear2}) {
                     std::vector<uint32_t> original, changed;
                     for (auto [p,i] : base) if (p == phase) original.push_back(i);
@@ -93,6 +99,7 @@ int main() {
                         return -1;
                     };
                     assert(first_gmm2(base) == 3 && first_gmm2(early) == 2);
+                    assert(first_gmm2(demand) <= first_gmm2(early));
                 }
             }
             assert(seen.size() == (blocks + (bs + 255)/256) * (18 + 20));

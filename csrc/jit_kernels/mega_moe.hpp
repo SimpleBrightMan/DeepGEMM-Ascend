@@ -30,9 +30,9 @@ struct MegaMoEArgs {
 static uint32_t ll_first_gmm2_lookahead(uint32_t num_tokens) {
     const char* env = std::getenv("DG_LL_FIRST_GMM2_LOOKAHEAD");
     const std::string_view policy = env == nullptr ? "auto" : env;
-    if (policy == "auto")
-        return num_tokens == 256 ? 1u : 2u;
-    DJ_HOST_ASSERT(policy == "1" or policy == "2", "DG_LL_FIRST_GMM2_LOOKAHEAD must be auto, 1 or 2");
+    if (policy == "auto" or policy == "0")
+        return 0u;
+    DJ_HOST_ASSERT(policy == "1" or policy == "2", "DG_LL_FIRST_GMM2_LOOKAHEAD must be auto, 0, 1 or 2");
     return policy == "1" ? 1u : 2u;
 }
 

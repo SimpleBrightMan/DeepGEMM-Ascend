@@ -12,9 +12,10 @@ python=${PY_BIN:-/usr/local/python3.12.13/bin/python}
 base_port=${BASE_PORT:-29600}
 timer=${ENABLE_TIMER:-0}
 skip_build=${SKIP_BUILD:-0}  # Set to 1 to reuse the shared checkout's native _C extension.
-lookahead=${DG_LL_FIRST_GMM2_LOOKAHEAD:-auto}
+lookahead=${DG_LL_FIRST_GMM2_LOOKAHEAD:-0}
 send_stagger=${DG_LL_MXFP8_SEND_STAGGER:-auto}
 check_send_order=${CHECK_SEND_ORDER:-0}
+check_aiv0=${CHECK_AIV0_QUANT:-0}
 sync=${PROFILE_SYNC:-${DG_LL_COMBINE_PROFILE_SYNC:-0}}
 routing=${ROUTING:-balanced}
 read -ra batches <<< "${BS_LIST:-64 256 1024}"
@@ -37,7 +38,7 @@ run_container() {
     printf -v inner '%q ' env "REPO_DIR=$repo" "LOG_DIR=$logs" "CANN_ENV=$cann" "PY_BIN=$python" \
         "BASE_PORT=$base_port" "BS_LIST=${batches[*]}" "ROUTING=$routing" \
         "ENABLE_TIMER=$timer" "PROFILE_SYNC=$sync" "SKIP_BUILD=$skip_build" "DG_LL_FIRST_GMM2_LOOKAHEAD=$lookahead" \
-        "DG_LL_MXFP8_SEND_STAGGER=$send_stagger" "CHECK_SEND_ORDER=$check_send_order" \
+        "DG_LL_MXFP8_SEND_STAGGER=$send_stagger" "CHECK_SEND_ORDER=$check_send_order" "CHECK_AIV0_QUANT=$check_aiv0" \
         bash "$repo/scripts/run_ep64_fp8_combine.sh" "$@"
     printf -v remote 'docker exec %q bash -lc %q' "$container" "$inner"
     ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=no "${nodes[node]}" "$remote"
@@ -74,6 +75,7 @@ from deep_gemm import _C
 path = Path(_C.__file__).resolve()
 assert path.parent == Path.cwd() / "deep_gemm", path
 assert not hasattr(_C, "_mega_moe_tile_combine_shape"), "stale N-tile quantization extension"
+assert hasattr(_C.SymmBuffer, "_mxfp8_received_rows"), "stale AIV0 quantization extension"
 _C._mega_moe_ll_mxfp8_send_stagger(1024, 64, "mxfp8")
 print(path)
 PY
@@ -111,6 +113,7 @@ worker() {
                       --samples-dir "$dir/mxfp8_samples_$tag")
     if [[ $timer == 1 ]]; then options+=(--timer-dir "$dir/mxfp8_timer_$tag"); fi
     if [[ $check_send_order == 1 ]]; then options+=(--check-send-order); fi
+    if [[ $check_aiv0 == 1 ]]; then options+=(--check-aiv0-quant); fi
     local logfile="$dir/mxfp8_$tag.log"
     if [[ $node == 0 ]]; then
         "$python" -u tests/test_mega_moe.py "${options[@]}" 2>&1 | tee "$logfile"
@@ -156,9 +159,10 @@ PY
 }
 
 [[ $skip_build =~ ^[01]$ ]] || { echo 'SKIP_BUILD must be 0 or 1' >&2; exit 2; }
-[[ $lookahead == auto || $lookahead == 1 || $lookahead == 2 ]] || { echo 'DG_LL_FIRST_GMM2_LOOKAHEAD must be auto, 1 or 2' >&2; exit 2; }
+[[ $lookahead == auto || $lookahead =~ ^[012]$ ]] || { echo 'DG_LL_FIRST_GMM2_LOOKAHEAD must be auto, 0, 1 or 2' >&2; exit 2; }
 [[ $send_stagger == auto || $send_stagger == 0 || $send_stagger == 1 ]] || { echo 'DG_LL_MXFP8_SEND_STAGGER must be auto, 0 or 1' >&2; exit 2; }
 [[ $check_send_order =~ ^[01]$ ]] || { echo 'CHECK_SEND_ORDER must be 0 or 1' >&2; exit 2; }
+[[ $check_aiv0 =~ ^[01]$ ]] || { echo 'CHECK_AIV0_QUANT must be 0 or 1' >&2; exit 2; }
 case ${1:-} in
     --build) prepare_extension; exit ;;
     --worker) worker "$2" "$3"; exit ;;

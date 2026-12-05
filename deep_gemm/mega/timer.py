@@ -9,7 +9,7 @@ import sys
 
 
 # Keep in sync with include/deep_gemm/mega_moe_timer.hpp.
-TIMER_PROTOCOL_VERSION = 7
+TIMER_PROTOCOL_VERSION = 9
 FIXED_NAMES = [
     'KERNEL_TIMING', 'AIV_METADATA', 'AIC_METADATA_WAIT', 'AIC_END_SYNC',
     'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC',
@@ -31,7 +31,8 @@ BLOCK_FAMILIES = {BLOCK_SEND, BLOCK_DISPATCH}
 DYNAMIC_NAMES_V6 = [BLOCK_SEND if name == 'AIV_COMBINE_ISSUE' else name for name in DYNAMIC_NAMES_V5]
 V7_FAMILIES = {'AIV_DISPATCH_ISSUE': BLOCK_DISPATCH, 'AIV_SWIGLU_ISSUE': 'AIV_SWIGLU_TILE',
                'AIV_SHARED_SWIGLU_ISSUE': 'AIV_SHARED_SWIGLU_TILE'}
-DYNAMIC_NAMES = [V7_FAMILIES.get(name, name) for name in DYNAMIC_NAMES_V6]
+DYNAMIC_NAMES_V7 = [V7_FAMILIES.get(name, name) for name in DYNAMIC_NAMES_V6]
+DYNAMIC_NAMES = ['AIV0_COMBINE_QUANT_TILE' if name == 'AIV_COMBINE_QUANT_ISSUE' else name for name in DYNAMIC_NAMES_V7]
 MAX_DYNAMIC_ITER = 8192
 N_CORE_COUNT = 96
 COUNTERS_PER_CORE = ((len(FIXED_NAMES) + len(DYNAMIC_NAMES) * MAX_DYNAMIC_ITER) * 2 + 15) // 16 * 16
@@ -42,7 +43,7 @@ VERSION_OFFSET = COUNTERS_PER_CORE - 1
 CYCLES_PER_US = 1000  # asc_get_system_cycle uses the 1 GHz system counter.
 
 LANES = ('AIC', 'AIV0', 'AIV1')
-AIV0_ONLY = {'AIV_METADATA', 'AIV_GMM1_PROLOGUE_ISSUE', 'AIV_GMM2_PROLOGUE_ISSUE'}
+AIV0_ONLY = {'AIV_METADATA', 'AIV_GMM1_PROLOGUE_ISSUE', 'AIV_GMM2_PROLOGUE_ISSUE', 'AIV0_COMBINE_QUANT_TILE'}
 AIV_BOTH = {
     'AIV_REDUCE_ISSUE', 'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC',
     'AIV_COMBINE_RECV_ISSUE', 'AIV_COMBINE_DEQUANT_REDUCE_ISSUE', 'AIV_COMBINE_WRITEBACK_ISSUE',
@@ -53,6 +54,7 @@ COMBINE_TRACKS = {
     'AIV_SWIGLU_TILE': (12, 'SwiGLU tile complete'),
     'AIV_SHARED_SWIGLU_TILE': (12, 'SwiGLU tile complete'),
     BLOCK_SEND: (5, 'M block send complete'),
+    'AIV0_COMBINE_QUANT_TILE': (3, 'GMM2 tile quantize and publish'),
     'AIV_COMBINE_LOAD_ISSUE': (1, 'sender load'),
     'AIV_COMBINE_QUANT_ISSUE': (3, 'quantize issue'),
     'AIV_COMBINE_QUANT_VECTOR': (4, 'quantize completion'),
@@ -71,7 +73,7 @@ def allocate_timer(device):
 
 
 def category(family):
-    if family == BLOCK_DISPATCH or family in ('AIV_SWIGLU_TILE', 'AIV_SHARED_SWIGLU_TILE'):
+    if family == BLOCK_DISPATCH or family in ('AIV_SWIGLU_TILE', 'AIV_SHARED_SWIGLU_TILE', 'AIV0_COMBINE_QUANT_TILE'):
         return 'mte3_completion'
     if family == BLOCK_SEND:
         return 'block_send_completion'
@@ -90,9 +92,9 @@ def decode(raw, rank=0):
     if len(raw) != TOTAL_BUFFER_SIZE:
         raise ValueError(f'rank {rank}: expected {TOTAL_BUFFER_SIZE} int64 values for timer v{TIMER_PROTOCOL_VERSION}, got {len(raw)}')
     version = int(raw[VERSION_OFFSET])
-    if version not in (5, 6, TIMER_PROTOCOL_VERSION):
+    if version not in (5, 6, 7, TIMER_PROTOCOL_VERSION):
         raise ValueError(f'rank {rank}: unsupported timer version {version}')
-    dynamic_names = {5: DYNAMIC_NAMES_V5, 6: DYNAMIC_NAMES_V6, 7: DYNAMIC_NAMES}[version]
+    dynamic_names = {5: DYNAMIC_NAMES_V5, 6: DYNAMIC_NAMES_V6, 7: DYNAMIC_NAMES_V7, 9: DYNAMIC_NAMES}[version]
     events = []
     for lane in range(N_CORE_COUNT):
         core, lane_idx = divmod(lane, len(LANES))
@@ -247,7 +249,7 @@ def regroup_csv(path, out_dir):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Export a core-grouped trace from a timer v5/v6/v7 buffer or its cycle CSV')
+    parser = argparse.ArgumentParser(description='Export a core-grouped trace from a timer v5/v6/v7/v9 buffer or its cycle CSV')
     parser.add_argument('raw', type=Path, help='little-endian int64 snapshot or rank timer .csv')
     parser.add_argument('--out-dir', required=True, type=Path)
     parser.add_argument('--rank', default=0, type=int)

@@ -252,6 +252,14 @@ static void register_apis(py::module_& m) {
         .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),
              py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"))
         .def_readonly("buffer", &SymmBuffer::buffer)
+        .def("_mxfp8_received_rows", [](SymmBuffer& handle, uint32_t ranks, uint32_t experts, uint32_t capacity,
+                                       uint32_t topk, uint32_t hidden, uint32_t intermediate, uint32_t shared) {
+            const auto config = get_workspace(ranks, experts, capacity, topk, hidden, intermediate, shared).config;
+            const auto ws = handle.get_workspace(config);
+            const int64_t stride = 2 * hidden;
+            return handle.buffer.narrow(0, ws.combine_input.offset, int64_t{topk} * capacity * stride)
+                .view(torch::kUInt8).view({topk, capacity, stride});
+        })
         .def_readonly("buffer_ptrs", &SymmBuffer::buffer_ptrs);
     m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe,
           py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"), py::arg("num_topk"),
