@@ -166,7 +166,7 @@ __simd_vf__ inline void vf_quantize_combine_row(__ubuf__ bfloat16_t* input, __ub
     constexpr uint32_t kPair = 2 * kGroup;
     static_assert(kHidden % kPair == 0);
     static_assert(not kInPlace or layout::supports_inplace_combine(kHidden));
-    static_assert(not kGroupedQuant or (kInPlace and kGroup == 32 and sizeof(vector_uint16_t) == 256));
+    static_assert(not kGroupedQuant or (kHidden % (2 * kPair) == 0 and kGroup == 32 and sizeof(vector_uint16_t) == 256));
     // In-place payload stores trail the input reader. Scales need a separate
     // destination until every BF16 channel has been consumed.
     const auto scale_output = kInPlace ? scale_scratch : output + kHidden;
