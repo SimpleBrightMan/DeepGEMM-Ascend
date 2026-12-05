@@ -11,6 +11,7 @@ cann=${CANN_ENV:-/usr/local/Ascend/cann-9.3.0.P257/set_env.sh}
 python=${PY_BIN:-/usr/local/python3.12.13/bin/python}
 base_port=${BASE_PORT:-29600}
 timer=${ENABLE_TIMER:-0}
+skip_build=${SKIP_BUILD:-0}  # Set to 1 to reuse the shared checkout's native _C extension.
 sync=${PROFILE_SYNC:-${DG_LL_COMBINE_PROFILE_SYNC:-0}}
 routing=${ROUTING:-balanced}
 read -ra batches <<< "${BS_LIST:-64 256 1024}"
@@ -32,16 +33,12 @@ run_container() {
     shift
     printf -v inner '%q ' env "REPO_DIR=$repo" "LOG_DIR=$logs" "CANN_ENV=$cann" "PY_BIN=$python" \
         "BASE_PORT=$base_port" "BS_LIST=${batches[*]}" "ROUTING=$routing" \
-        "ENABLE_TIMER=$timer" "PROFILE_SYNC=$sync" bash "$repo/scripts/run_ep64_fp8_combine.sh" "$@"
+        "ENABLE_TIMER=$timer" "PROFILE_SYNC=$sync" "SKIP_BUILD=$skip_build" bash "$repo/scripts/run_ep64_fp8_combine.sh" "$@"
     printf -v remote 'docker exec %q bash -lc %q' "$container" "$inner"
     ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=no "${nodes[node]}" "$remote"
 }
 
-prepare_build() {
-    load_env
-    # Serialize builds even if multiple masters share this checkout.
-    exec 9>"$logs/.build.lock"
-    flock 9
+build_extension() {
     for dep in third-party/deep-jit third-party/magic_enum; do
         if [[ ! -d "$dep/include" ]]; then
             git submodule update --init -- "$dep"
@@ -53,7 +50,22 @@ prepare_build() {
         if [[ -f /usr/include/elfutils/libdwfl.h ]]; then export CPATH="${CPATH:+$CPATH:}/usr/include"; fi
     fi
     DG_SKIP_BUILD=0 DG_USE_LOCAL_VERSION=0 "$python" setup.py build_ext --inplace
-    "$python" -c 'import pathlib,deep_gemm; assert pathlib.Path(deep_gemm._C.__file__).resolve().parent == pathlib.Path.cwd()/"deep_gemm"'
+}
+
+prepare_extension() {
+    load_env
+    exec 9>"$logs/.build.lock"
+    if [[ $skip_build == 1 ]]; then
+        flock -s 9
+        echo "SKIP_BUILD=1: loading the existing native extension from $repo/deep_gemm"
+    else
+        flock 9
+        build_extension
+    fi
+    "$python" -c 'import pathlib,deep_gemm; p=pathlib.Path(deep_gemm._C.__file__).resolve(); assert p.parent == pathlib.Path.cwd()/"deep_gemm", p; print(p)' || {
+        echo "Could not load _C from $repo/deep_gemm. Use SKIP_BUILD=0 to build it on node0." >&2
+        return 1
+    }
 }
 
 worker() {
@@ -136,8 +148,9 @@ for bs in batches:
 PY
 }
 
+[[ $skip_build =~ ^[01]$ ]] || { echo 'SKIP_BUILD must be 0 or 1' >&2; exit 2; }
 case ${1:-} in
-    --build) prepare_build; exit ;;
+    --build) prepare_extension; exit ;;
     --worker) worker "$2" "$3"; exit ;;
     --summary) summarize "$2"; exit ;;
     '') ;;
