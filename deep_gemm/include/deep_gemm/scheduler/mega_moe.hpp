@@ -12,6 +12,30 @@ struct LinearTaskState {
     uint32_t task_base[static_cast<uint32_t>(BlockPhase::kDone) - 1]{};  // BlockPhase order: routed Linear1/2, then shared Linear1/2
 };
 
+// Change only the starting row within a sender core's cyclic share of a ready M block.
+struct StaggeredCombineRows {
+    uint32_t next_row = 0;
+
+    __aicore__ constexpr void begin(uint32_t rank, uint32_t block, uint32_t core, uint32_t valid_m) {
+        next_row = core;
+        if (valid_m <= core + kNumAICores)
+            return;  // Zero or one owned row.
+        static_assert(layout::BLOCK_M % kNumAICores == 0);
+        constexpr uint32_t full_rounds = layout::BLOCK_M / kNumAICores;
+        const uint32_t seed = rank / full_rounds + rank % full_rounds + block;
+        // Keep the common full-block path a constant modulus. Tail arithmetic runs once per block.
+        const uint32_t first = valid_m == layout::BLOCK_M ? seed % full_rounds :
+            seed % (1 + (valid_m - 1 - core) / kNumAICores);
+        next_row += first * kNumAICores;
+    }
+
+    __aicore__ constexpr uint32_t take(uint32_t core, uint32_t valid_m) {
+        const uint32_t row = next_row;
+        next_row = row + kNumAICores < valid_m ? row + kNumAICores : core;
+        return row;
+    }
+};
+
 // Map logical M-blocks to nonempty local experts
 template <const auto& kWorkspace, bool kLowLatency>
 struct ExpertCursor {

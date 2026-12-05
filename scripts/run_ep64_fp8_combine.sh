@@ -13,6 +13,8 @@ base_port=${BASE_PORT:-29600}
 timer=${ENABLE_TIMER:-0}
 skip_build=${SKIP_BUILD:-0}  # Set to 1 to reuse the shared checkout's native _C extension.
 lookahead=${DG_LL_FIRST_GMM2_LOOKAHEAD:-auto}
+send_stagger=${DG_LL_MXFP8_SEND_STAGGER:-auto}
+check_send_order=${CHECK_SEND_ORDER:-0}
 sync=${PROFILE_SYNC:-${DG_LL_COMBINE_PROFILE_SYNC:-0}}
 routing=${ROUTING:-balanced}
 read -ra batches <<< "${BS_LIST:-64 256 1024}"
@@ -35,6 +37,7 @@ run_container() {
     printf -v inner '%q ' env "REPO_DIR=$repo" "LOG_DIR=$logs" "CANN_ENV=$cann" "PY_BIN=$python" \
         "BASE_PORT=$base_port" "BS_LIST=${batches[*]}" "ROUTING=$routing" \
         "ENABLE_TIMER=$timer" "PROFILE_SYNC=$sync" "SKIP_BUILD=$skip_build" "DG_LL_FIRST_GMM2_LOOKAHEAD=$lookahead" \
+        "DG_LL_MXFP8_SEND_STAGGER=$send_stagger" "CHECK_SEND_ORDER=$check_send_order" \
         bash "$repo/scripts/run_ep64_fp8_combine.sh" "$@"
     printf -v remote 'docker exec %q bash -lc %q' "$container" "$inner"
     ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=no "${nodes[node]}" "$remote"
@@ -64,7 +67,7 @@ prepare_extension() {
         flock 9
         build_extension
     fi
-    "$python" -c 'import pathlib,deep_gemm; p=pathlib.Path(deep_gemm._C.__file__).resolve(); assert p.parent == pathlib.Path.cwd()/"deep_gemm", p; deep_gemm._C._mega_moe_ll_first_gmm2_lookahead(256); print(p)' || {
+    "$python" -c 'import pathlib,deep_gemm; p=pathlib.Path(deep_gemm._C.__file__).resolve(); assert p.parent == pathlib.Path.cwd()/"deep_gemm", p; deep_gemm._C._mega_moe_ll_mxfp8_send_stagger(1024, 64, "mxfp8"); print(p)' || {
         echo "Could not load _C from $repo/deep_gemm. Use SKIP_BUILD=0 to build it on node0." >&2
         return 1
     }
@@ -101,6 +104,7 @@ worker() {
                  --routing "$routing" --num-tokens "${batches[@]}" --output-tag "$tag"
                  --samples-dir "$dir/${mode}_samples_$tag")
         if [[ $timer == 1 ]]; then options+=(--timer-dir "$dir/${mode}_timer_$tag"); fi
+        if [[ $mode == mxfp8 && $check_send_order == 1 ]]; then options+=(--check-send-order); fi
         logfile="$dir/${mode}_$tag.log"
         if [[ $node == 0 ]]; then
             "$python" -u tests/test_mega_moe.py "${options[@]}" 2>&1 | tee "$logfile"
@@ -152,6 +156,8 @@ PY
 
 [[ $skip_build =~ ^[01]$ ]] || { echo 'SKIP_BUILD must be 0 or 1' >&2; exit 2; }
 [[ $lookahead == auto || $lookahead == 1 || $lookahead == 2 ]] || { echo 'DG_LL_FIRST_GMM2_LOOKAHEAD must be auto, 1 or 2' >&2; exit 2; }
+[[ $send_stagger == auto || $send_stagger == 0 || $send_stagger == 1 ]] || { echo 'DG_LL_MXFP8_SEND_STAGGER must be auto, 0 or 1' >&2; exit 2; }
+[[ $check_send_order =~ ^[01]$ ]] || { echo 'CHECK_SEND_ORDER must be 0 or 1' >&2; exit 2; }
 case ${1:-} in
     --build) prepare_extension; exit ;;
     --worker) worker "$2" "$3"; exit ;;

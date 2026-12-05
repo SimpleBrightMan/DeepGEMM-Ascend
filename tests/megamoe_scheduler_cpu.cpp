@@ -1,4 +1,5 @@
 #include <cassert>
+#include <array>
 #include <set>
 #include <utility>
 #include <vector>
@@ -31,7 +32,37 @@ std::vector<Task> replay(uint32_t bs, uint32_t blocks, uint32_t core, bool weigh
     }
 }
 
+static void check_staggered_send_rows() {
+    constexpr uint32_t cores = deep_gemm::kNumAICores;
+    constexpr uint32_t rounds = layout::BLOCK_M / cores;
+    // Include zero-owned lanes, uneven expert tails and consecutive/reused ring blocks.
+    for (uint32_t valid = 0; valid <= layout::BLOCK_M; ++valid) {
+        for (uint32_t rank = 0; rank < 64; ++rank) {
+            std::array<sched::StaggeredCombineRows,cores> cursors{};
+            for (uint32_t block : {0u, 1u, 7u, 48u}) {
+                std::array<bool,layout::BLOCK_M> seen{};
+                for (uint32_t core = 0; core < cores; ++core)
+                    cursors[core].begin(rank,block,core,valid);
+                // A lane yields after each submitted row and resumes from the same cursor.
+                for (uint32_t step = 0; step < rounds; ++step) {
+                    for (uint32_t core = 0; core < cores && core + step * cores < valid; ++core) {
+                        const uint32_t owned = 1 + (valid - core - 1) / cores;
+                        const uint32_t phase = (rank / rounds + rank % rounds + block) % owned;
+                        const uint32_t row = cursors[core].take(core,valid);
+                        assert(row == core + ((step + phase) % owned) * cores);
+                        assert(row < valid && !seen[row]);
+                        seen[row] = true;
+                    }
+                }
+                for (uint32_t row = 0; row < layout::BLOCK_M; ++row)
+                    assert(seen[row] == (row < valid));
+            }
+        }
+    }
+}
+
 int main() {
+    check_staggered_send_rows();
     for (uint32_t bs : {0u, 64u, 256u, 1024u}) {
         for (uint32_t blocks : {0u, 1u, 2u, 6u, 24u, 49u}) {
             std::set<Task> seen;

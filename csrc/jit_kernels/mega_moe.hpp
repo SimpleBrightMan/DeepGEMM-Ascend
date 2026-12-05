@@ -36,6 +36,15 @@ static uint32_t ll_first_gmm2_lookahead(uint32_t num_tokens) {
     return policy == "1" ? 1u : 2u;
 }
 
+static bool ll_mxfp8_send_stagger(uint32_t num_tokens, uint32_t num_ranks, std::string_view combine_mode) {
+    const char* env = std::getenv("DG_LL_MXFP8_SEND_STAGGER");
+    const std::string_view policy = env == nullptr ? "auto" : env;
+    DJ_HOST_ASSERT(policy == "auto" or policy == "0" or policy == "1",
+                   "DG_LL_MXFP8_SEND_STAGGER must be auto, 0 or 1");
+    return combine_mode == "mxfp8" and num_ranks > 1 and
+        (policy == "1" or (policy == "auto" and num_ranks == 64 and num_tokens == 1024));
+}
+
 static void launch_mega_moe(const MegaMoEArgs& args) {
     const auto& workspace = args.workspace;
     const auto& config = workspace.config;
@@ -54,9 +63,11 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
                          num_expected_m_blocks <= mega_moe::layout::kNumCompletionMBlocks;
     }
     const char* combine_format = "BFloat16";
+    bool stagger_send = false;
     if (is_low_latency) {
         const char* choice = std::getenv("DG_MEGA_MOE_LL_COMBINE");
         const std::string_view mode = choice == nullptr ? "mxfp8" : choice;
+        stagger_send = ll_mxfp8_send_stagger(args.num_tokens, config.num_ranks, mode);
         if (mode == "mxfp8") {
             const char* optimize = std::getenv("DG_LL_FP8_COMBINE");
             combine_format = optimize != nullptr and std::string_view(optimize) == "1" ? "MxFp8Optimized" : "MxFp8";
@@ -70,7 +81,7 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::mega_moe::layout::CombineWireFormat::{}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::mega_moe::layout::CombineWireFormat::{}, {}, {}, {}>);
 }}
 
 )",
@@ -79,7 +90,7 @@ static void __instantiate() {{
         is_low_latency, workspace.num_max_progress_blocks,
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
         args.rms_weight != nullptr, combine_format, args.timer != nullptr,
-        is_low_latency ? ll_first_gmm2_lookahead(args.num_tokens) : 2u);
+        is_low_latency ? ll_first_gmm2_lookahead(args.num_tokens) : 2u, stagger_send);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_moe", code);
         return;

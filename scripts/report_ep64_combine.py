@@ -381,9 +381,14 @@ def analyze(bs, traces, samples, directory, run):
         ]
         if block_times:
             milestones = defaultdict(list)
+            send_by_half = defaultdict(list)
             for rank in paired:
                 lanes, origin, full = data[mode][rank]
                 blocks = lanes['blocks']
+                if blocks is not None:
+                    send_by_half[(rank % 8) // 4].append(
+                        mean(lanes[c, 'metrics']['send_block'] for c in range(32)) / 1000
+                    )
                 if not full or not blocks or 0 not in blocks:
                     continue
                 starts = [
@@ -394,6 +399,11 @@ def analyze(bs, traces, samples, directory, run):
                 milestones['block0_ready'].append((blocks[0][1] - origin) / 1000)
                 milestones['block0_send_done'].append((blocks[0][2] - origin) / 1000)
                 milestones['all_send_done'].append((max(b[2] for b in blocks.values()) - origin) / 1000)
+            for half, times in sorted(send_by_half.items()):
+                out.append(
+                    f'{mode} local_rank={4 * half}-{4 * half + 3}: n={len(times)} ranks, '
+                    f'sum of sender block windows us/lane, rankMean={mean(times):.3f} rankP95={percentile(times, 0.95):.3f}'
+                )
             for label, times in milestones.items():
                 out.append(
                     f'{mode} {label}: n={len(times)} rank-local us from kernel origin, '

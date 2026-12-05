@@ -853,7 +853,8 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 }
 
 // AIV1: epilogue, dispatch, and combine
-template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, CombineWireFormat kWireFormat, uint32_t kFirstGmm2Lookahead, typename rmsnorm_type, bool kTimer>
+template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, CombineWireFormat kWireFormat,
+          uint32_t kFirstGmm2Lookahead, bool kStaggerSend, typename rmsnorm_type, bool kTimer>
 __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                           uint32_t num_tokens, uint32_t rank_idx,
                                           CombineReduceState<kWorkspace>& reduce,
@@ -1226,6 +1227,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     struct CombinePushState {
         sched::ExpertCursor<kWorkspace, kLowLatency> expert;
+        sched::StaggeredCombineRows send_rows;
         uint32_t stage_idx = 0;
         uint32_t pool_block_idx = 0;
         uint32_t m_idx_in_block;
@@ -1250,12 +1252,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             push.valid_m = push.expert.advance_to(buffer, pool_block_idx);
             if constexpr (kTimer)
                 timer.begin_m_block(AIV_COMBINE_BLOCK, pool_block_idx, core_idx < push.valid_m ? ready_cycle : 0);
+            if constexpr (kStaggerSend)
+                push.send_rows.begin(rank_idx, pool_block_idx, core_idx, push.valid_m);
         }
         const auto src_metadata_base = kWorkspace.routed.src_metadata.get_ptr(buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M);
         const auto src_block = routed_output + kConfig.get_ring_m_idx(pool_block_idx) * kConfig.hidden;
 
         for (uint32_t step_idx = 0; step_idx < (kLowLatency ? 1u : kNumCommRowsPerStep) and push.m_idx_in_block < push.valid_m; ++ step_idx) {
-            const uint32_t m_idx_in_block = push.m_idx_in_block;
+            // Logical progress stays monotonic for yields, retirement and the block timer.
+            // Both the payload and its routing metadata use the same physical row.
+            const uint32_t m_idx_in_block = kStaggerSend ? push.send_rows.take(core_idx, push.valid_m) : push.m_idx_in_block;
             push.m_idx_in_block += kNumAICores;
             const uint32_t stage_idx = push.stage_idx;
             if (++ push.stage_idx == num_push_stages)
@@ -1407,7 +1413,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
           uint32_t kNumMaxTokensPerRank, uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t, bool kRMSNorm = false,
-          CombineWireFormat kWireFormat = CombineWireFormat::BFloat16, bool kTimer = false, uint32_t kFirstGmm2Lookahead = 2>
+          CombineWireFormat kWireFormat = CombineWireFormat::BFloat16, bool kTimer = false,
+          uint32_t kFirstGmm2Lookahead = 2, bool kStaggerSend = false>
 __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp,
                                             layout::SymBuffer sym_buffer,
@@ -1430,6 +1437,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
                   (kConfig.intermediate_hidden / (BLOCK_N / 2)) % kNumLocalityDomains == 0);
 
     static_assert(kLowLatency or kWireFormat == CombineWireFormat::BFloat16);
+    static_assert(not kStaggerSend or (kLowLatency and layout::is_combine_mxfp8(kWireFormat)));
     static_assert(kNumExperts <= layout::kNumMaxExperts and kNumExperts / kNumRanks <= layout::kNumMaxLocalExperts);
     asc_init();
     const uint32_t core_idx = static_cast<uint32_t>(block_idx);
@@ -1499,7 +1507,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
             asc_sync_inter_wait(PIPE_V, kCombinePushRetiredID);
     } else {
         // AIV1: epilogue, communication, and early reduction
-        aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kWireFormat, kFirstGmm2Lookahead>(buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps, timer);
+        aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kWireFormat, kFirstGmm2Lookahead, kStaggerSend>(buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps, timer);
     }
     // Handoff read retirement without waiting for the final output stores.
     asc_sync_block_arrive(PIPE_MTE2, kCleanupReadyID);

@@ -301,6 +301,35 @@ def sync_before_forward(group):
         dist.all_reduce(torch.ones(1, device='npu', dtype=torch.float32), group=group)
 
 
+def check_send_order(case, *, compile_only=False):
+    """Compare two LL MXFP8 send orders on identical weights and routing before profiling."""
+    key = 'DG_LL_MXFP8_SEND_STAGGER'
+    previous = os.environ.get(key)
+    outputs = []
+    try:
+        for order in ('0', '1'):
+            os.environ[key] = order
+            if compile_only:
+                case.run_fused(low_latency=True)
+            else:
+                sync_before_forward(case.buffer.group)
+                out = torch.full_like(case.y, float('nan'))
+                case.run_fused(low_latency=True, out=out)
+                outputs.append(out)
+    finally:
+        if previous is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = previous
+    if not compile_only:
+        linear, staggered = outputs
+        match = torch.isfinite(staggered).all() & (linear.view(torch.int16) == staggered.view(torch.int16)).all()
+        all_match = match.to(torch.int32).reshape(1)
+        dist.all_reduce(all_match, op=dist.ReduceOp.MIN, group=case.buffer.group)
+        if not all_match.item():
+            raise RuntimeError('Linear and staggered MXFP8 outputs are non-finite or differ bitwise on at least one rank')
+
+
 def benchmark(case, skip_baseline_timing=False, low_latency=None, sample_csv=None):
     sync_before_forward(case.buffer.group)
     profile = partial(bench_msprof, kernel_names='mega_moe_impl', barrier_comm_profiling=True, backend='fast')
@@ -355,6 +384,8 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None, sample_csv=Non
 
 def test(local_rank, args):
     rank, num_ranks, group = init_dist(local_rank, args.num_processes)
+    if args.check_send_order and num_ranks < 2:
+        raise ValueError('--check-send-order requires multiple ranks')
 
     def buffer_key(config):
         (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = config
@@ -392,7 +423,10 @@ def test(local_rank, args):
             try:
                 for config in configs[local_rank::args.num_processes]:
                     prepare(config[3])
-                    case.run_fused(low_latency=args.low_latency)
+                    if args.check_send_order:
+                        check_send_order(case, compile_only=True)
+                    else:
+                        case.run_fused(low_latency=args.low_latency)
                     if timer is not None:
                         # Compile timer-on before any rank enters the collective kernel.
                         case.run_fused(low_latency=args.low_latency, timer=timer)
@@ -412,8 +446,15 @@ def test(local_rank, args):
                 if local_rank == 0:
                     if args.low_latency is True:
                         config += f' | first_gmm2_lookahead={deep_gemm._C._mega_moe_ll_first_gmm2_lookahead(num_tokens)}'
+                        wire = os.getenv('DG_MEGA_MOE_LL_COMBINE', 'mxfp8')
+                        stagger = deep_gemm._C._mega_moe_ll_mxfp8_send_stagger(num_tokens, num_ranks, wire)
+                        config += f' | send_order={"staggered" if stagger else "linear"}'
+                        if args.check_send_order:
+                            config += ' | verify_send_order=1'
                     print(f'{config} | ', end='', flush=True)
                 prepare(num_tokens)
+                if args.check_send_order:
+                    check_send_order(case)
                 if not args.skip_correctness:
                     sync_before_forward(group)
                     if case_idx == 1 and case.rms_weight is not None:
@@ -483,10 +524,13 @@ if __name__ == '__main__':
                         help='warm up 10 timer-on forwards per case, then export the 11th to rank-local CSV and JSON')
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
+    parser.add_argument('--check-send-order', action='store_true', help='compare linear and staggered LL MXFP8 outputs bitwise before profiling')
     args = parser.parse_args()
     if args.output_tag and not all(c.isalnum() or c in '-_' for c in args.output_tag):
         parser.error('--output-tag accepts letters, digits, underscores and hyphens')
     args.low_latency = None if args.low_latency == 'auto' else args.low_latency == '1'
+    if args.check_send_order and (args.low_latency is not True or os.getenv('DG_MEGA_MOE_LL_COMBINE', 'mxfp8') != 'mxfp8'):
+        parser.error('--check-send-order requires --low-latency 1 and MXFP8 combine')
     if args.rms_norm and args.rms_eps is None:
         parser.error('--rms-eps is required when --rms-norm=1')
 

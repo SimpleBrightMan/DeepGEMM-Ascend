@@ -197,6 +197,19 @@ BS_LIST="256 1024" DG_LL_FIRST_GMM2_LOOKAHEAD=auto SKIP_BUILD=1 ENABLE_TIMER=1 b
 
 每次运行后用 `scripts/report_ep64_combine.py --run <时间戳>` 固定本轮。比较相同格式的 `first_gmm2_issue`、`block0_send_done`、`all_send_done` 和无 kernel 打点的 64-rank 延迟。用 `BS_LIST=1024 DG_LL_FIRST_GMM2_LOOKAHEAD=1` 可单独验证大批量的调度假设。
 
+#### BS1024 的 MXFP8 combine 发送错峰
+
+在同一个已就绪的 M 块内，每个 AIV1 仍负责 `core, core+32, ...`，从自己的行集合中轮转换一个起点。满块的 8 机 × 8 rank 配置使用 `(node_rank + local_rank + pool_m_block) % 8`。尾块按该核的实际行数取模。每次调度仍提交一整行，payload 与路由 metadata 使用同一个物理行号。调度只依赖 rank、块号和行数，适用于 balanced、uniform 和 skew 路由。
+
+`DG_LL_MXFP8_SEND_STAGGER=auto` 默认仅在 LL、EP64、实际 BS1024 的 MXFP8 combine 开启。设为 `0` 使用原顺序，设为 `1` 可在其他多 rank LL MXFP8 用例测试。节点日志对每个 case 打印生效的 `send_order`。以下两轮固定 GMM 调度，比较同格式的 MXFP8；BF16 仍作为共同对照。首次运行在 node0 构建本分支的 `_C`，后续切换复用该扩展。
+
+```bash
+BS_LIST=1024 DG_LL_FIRST_GMM2_LOOKAHEAD=2 DG_LL_MXFP8_SEND_STAGGER=0 SKIP_BUILD=0 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
+BS_LIST=1024 DG_LL_FIRST_GMM2_LOOKAHEAD=2 DG_LL_MXFP8_SEND_STAGGER=1 SKIP_BUILD=1 CHECK_SEND_ORDER=1 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
+```
+
+`CHECK_SEND_ORDER=1` 在 MXFP8 性能采集前用相同输入各执行一次原顺序和错峰顺序，检查所有 rank 的有限输出逐位一致。它可与 `ROUTING=skew` 一起使用。报告列出 local rank 0–3 和 4–7 的发送块窗口，以及所有本地块写完的 `all_send_done`。用 30 轮无 kernel 打点的最慢 rank P50/P95 判断端到端收益。
+
 默认 `SKIP_BUILD=0`，启动器每次在 node0 容器内执行一次 `build_ext --inplace` 增量构建。设为 `1` 时，node0 直接导入并核对共享 checkout 中的 `_C`，成功后再通过 SSH 和 `docker exec` 在 8 个容器内各启动 8 个进程。设备 kernel 在首次遇到新形状或 JIT 缓存未命中时仍会编译。构建和 worker 使用 HTTP/HTTPS 代理 `http://141.1.171.5:55667`。容器内 JIT 缓存和 GCC 12 兼容头分别位于 `/tmp/dg_jit_cache_ep64` 和 `/tmp/dg_stdlib_shim`。可用 `PROFILE_SYNC=1 ENABLE_TIMER=1` 采带向量完成等待的诊断流水。
 
 共享盘 `ep64_logs/<时间戳>/` 保存各节点的日志、逐 rank 样本和可选的 trace。汇总先对每个 rank 的 30 次无打点 kernel 求均值，再列出 64 个 rank 均值的平均值和极差（最大减最小）。每个 rank 的 trace JSON 按物理 AI Core 分组，前三行依次是 AIC、AIV0 和 AIV1，下面是本核实际出现的 combine 细分轨道。

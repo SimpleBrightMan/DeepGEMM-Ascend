@@ -17,7 +17,8 @@ HOSTS = ['141.61.54.180', '141.61.54.176', '141.61.54.172', '141.61.54.168',
          '141.61.54.220', '141.61.54.216', '141.61.54.212', '141.61.54.208']
 SSH_OPTIONS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
                '-o', 'StrictHostKeyChecking=accept-new']
-COMBINE_ENV = ('DG_MEGA_MOE_LL_COMBINE', 'DG_LL_FP8_COMBINE', 'DG_LL_COMBINE_PROFILE_SYNC', 'DG_LL_FIRST_GMM2_LOOKAHEAD')
+COMBINE_ENV = ('DG_MEGA_MOE_LL_COMBINE', 'DG_LL_FP8_COMBINE', 'DG_LL_COMBINE_PROFILE_SYNC',
+               'DG_LL_FIRST_GMM2_LOOKAHEAD', 'DG_LL_MXFP8_SEND_STAGGER')
 
 
 def shell(host, command, *, local):

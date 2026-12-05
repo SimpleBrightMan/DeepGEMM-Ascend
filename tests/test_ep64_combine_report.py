@@ -58,6 +58,8 @@ class ReportTests(unittest.TestCase):
             self.assertIn('v5 row-issue records=0, completed sender core-block records=34', result)
             self.assertIn('block0_send_done: n=1 rank-local us from kernel origin, p50=0.331', result)
             self.assertIn('all_send_done: n=1 rank-local us from kernel origin, p50=0.900', result)
+            self.assertIn('mxfp8 local_rank=0-3: n=1 ranks, sum of sender block windows us/lane, rankMean=0.222', result)
+            self.assertNotIn('local_rank=4-7', result)
 
     def test_overlapping_waits_and_nested_events(self):
         with TemporaryDirectory() as d:
