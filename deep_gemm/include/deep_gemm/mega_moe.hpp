@@ -1224,13 +1224,19 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             return;
 
         const uint32_t pool_block_idx = push.pool_block_idx;
-        if (push.m_idx_in_block == core_idx)
+        if (push.m_idx_in_block == core_idx) {
+            // Timestamp this core's first successful ready check, before resolving the expert tail.
+            int64_t ready_cycle = 0;
+            if constexpr (kTimer)
+                ready_cycle = static_cast<int64_t>(asc_get_system_cycle());
             push.valid_m = push.expert.advance_to(buffer, pool_block_idx);
+            if constexpr (kTimer)
+                timer.begin_combine_block(pool_block_idx, core_idx < push.valid_m ? ready_cycle : 0);
+        }
         const auto src_metadata_base = kWorkspace.routed.src_metadata.get_ptr(buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M);
         const auto src_block = routed_output + kConfig.get_ring_m_idx(pool_block_idx) * kConfig.hidden;
 
         for (uint32_t step_idx = 0; step_idx < (kLowLatency ? 1u : kNumCommRowsPerStep) and push.m_idx_in_block < push.valid_m; ++ step_idx) {
-            TimerScope<kTimer> trace(timer, AIV_COMBINE_ISSUE);
             const uint32_t m_idx_in_block = push.m_idx_in_block;
             push.m_idx_in_block += kNumAICores;
             const uint32_t stage_idx = push.stage_idx;
@@ -1244,13 +1250,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if constexpr (kMxFp8 and not kInplacePush)
                 wait<PIPE_V, PIPE_MTE2>(kMxPushInputFree, stage_idx);
             asc_lock(PIPE_MTE2, stage_idx);
-            uint32_t load_trace = 0;
-            if constexpr (kMxFp8)
-                load_trace = timer.begin(AIV_COMBINE_LOAD_ISSUE);
             copy_gm_to_ub(ub_push_token[stage_idx].ptr(), src, 1, kConfig.hidden,
                           kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
-            if constexpr (kMxFp8)
-                timer.finish(AIV_COMBINE_LOAD_ISSUE, load_trace);
             asc_unlock(PIPE_MTE2, stage_idx);
 
             const uint32_t dst_rank_idx = combine_metadata >> 24;
@@ -1262,28 +1263,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 constexpr ub_ptr<uint8_t> ub_push_scale_scratch(1, layout::kCombineScaleScratchBytes, kCombineScaleScratchAddr);
                 const auto packed = ub_push_token[stage_idx].template ptr<uint8_t>();
                 asc_lock(PIPE_V, stage_idx);
-                uint32_t vector_trace = 0;
-                if (timer.vector_completion()) {
-                    const uint32_t ready_trace = timer.begin(AIV_COMBINE_QUANT_READY_WAIT);
-                    wait_combine_vector();
-                    timer.finish(AIV_COMBINE_QUANT_READY_WAIT, ready_trace);
-                    vector_trace = timer.begin(AIV_COMBINE_QUANT_VECTOR);
-                }
-                const auto quant_trace = timer.begin(AIV_COMBINE_QUANT_ISSUE);
                 vf_quantize_combine_row<kConfig.hidden, true>(
                     ub_push_token[stage_idx].ptr(), packed, ub_push_scale_scratch.ptr());
-                timer.finish(AIV_COMBINE_QUANT_ISSUE, quant_trace);
-                if (timer.vector_completion()) {
-                    wait_combine_vector();
-                    timer.finish(AIV_COMBINE_QUANT_VECTOR, vector_trace);
-                }
                 asc_unlock(PIPE_V, stage_idx);
 
                 asc_lock(PIPE_MTE3, stage_idx);
-                const auto push_trace = timer.begin(AIV_COMBINE_PUSH_ISSUE);
                 copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(dst), packed, 1, kMxBytes,
                               kMxBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
-                timer.finish(AIV_COMBINE_PUSH_ISSUE, push_trace);
                 asc_unlock(PIPE_MTE3, stage_idx);
             } else if constexpr (kMxFp8) {
                 const auto packed = ub_push_token[stage_idx].template ptr<uint8_t>() +
@@ -1291,27 +1277,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 wait<PIPE_MTE3, PIPE_V>(kMxPushEmpty, stage_idx);
                 notify<PIPE_MTE2, PIPE_V>(kMxPushInputReady);
                 wait<PIPE_MTE2, PIPE_V>(kMxPushInputReady);
-                uint32_t vector_trace = 0;
-                if (timer.vector_completion()) {
-                    const uint32_t ready_trace = timer.begin(AIV_COMBINE_QUANT_READY_WAIT);
-                    wait_combine_vector();
-                    timer.finish(AIV_COMBINE_QUANT_READY_WAIT, ready_trace);
-                    vector_trace = timer.begin(AIV_COMBINE_QUANT_VECTOR);
-                }
-                const auto quant_trace = timer.begin(AIV_COMBINE_QUANT_ISSUE);
                 vf_quantize_combine_row<kConfig.hidden, false>(ub_push_token[stage_idx].ptr(), packed);
-                timer.finish(AIV_COMBINE_QUANT_ISSUE, quant_trace);
-                if (timer.vector_completion()) {
-                    wait_combine_vector();
-                    timer.finish(AIV_COMBINE_QUANT_VECTOR, vector_trace);
-                }
                 notify<PIPE_V, PIPE_MTE2>(kMxPushInputFree, stage_idx);
                 notify<PIPE_V, PIPE_MTE3>(kMxPushReady);
                 wait<PIPE_V, PIPE_MTE3>(kMxPushReady);
-                const auto push_trace = timer.begin(AIV_COMBINE_PUSH_ISSUE);
                 copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(dst), packed, 1, kMxBytes,
                               kMxBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
-                timer.finish(AIV_COMBINE_PUSH_ISSUE, push_trace);
                 notify<PIPE_MTE3, PIPE_V>(kMxPushEmpty, stage_idx);
             } else {
                 // HalfBFloat16 is a traffic-only benchmark. The original receiver still reads a full row.
@@ -1324,6 +1295,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
 
         if (push.m_idx_in_block >= push.valid_m) {
+            if constexpr (kTimer) {
+                if (core_idx < push.valid_m) {
+                    // All of this core's stores for the block are queued. Fence only the final one.
+                    notify<PIPE_MTE3, PIPE_S>(kCommDone);
+                    wait<PIPE_MTE3, PIPE_S>(kCommDone);
+                    timer.finish(AIV_COMBINE_BLOCK, pool_block_idx);
+                }
+            }
             push.m_idx_in_block = core_idx;
             ++ push.pool_block_idx;
 

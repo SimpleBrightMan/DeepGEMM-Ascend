@@ -31,6 +31,22 @@ int main() {
     assert(data[N_TIMING_COUNTER + AIC_GMM1_ISSUE] == 1);
     assert(data[VERSION_OFFSET] == TIMER_PROTOCOL_VERSION);
 
+    // Three pool blocks: a full block, an expert tail with no row on this lane, then another full block.
+    const auto block = 2 * (FIXED_TIMING_COUNT + AIV_COMBINE_BLOCK * MAX_DYNAMIC_ITER);
+    data[block+2] = data[block+3] = 42;  // Warm-up data must not turn the empty block into a slice.
+    for (uint32_t m = 0; m < 3; ++m) {
+        timer.begin_combine_block(m, m == 1 ? 0 : static_cast<int64_t>(asc_get_system_cycle()));
+        if (m != 1)
+            timer.finish(AIV_COMBINE_BLOCK, m);
+    }
+    timer.flush();
+    assert(data[N_TIMING_COUNTER + AIV_COMBINE_BLOCK] == 3);
+    assert(data[block] < data[block+1] && data[block+1] < data[block+4] && data[block+4] < data[block+5]);
+    assert(data[block+2] == 0 && data[block+3] == 0);
+    timer.begin_combine_block(MAX_DYNAMIC_ITER, 42);
+    timer.flush();
+    assert(data[N_TIMING_COUNTER + AIV_COMBINE_BLOCK] == MAX_DYNAMIC_ITER + 1);
+
     PipelineTimer<true> second(data.data(), 0);
     for (int i = 0; i <= MAX_DYNAMIC_ITER; ++i)
         second.finish(AIC_GMM1_ISSUE, second.begin(AIC_GMM1_ISSUE));

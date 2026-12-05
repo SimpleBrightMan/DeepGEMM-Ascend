@@ -17,6 +17,7 @@ MODES = ('bf16', 'mxfp8')
 LANES = ('AIC', 'AIV0', 'AIV1')
 RANKS = set(range(64))
 SEND, REDUCE = 'AIV_COMBINE_ISSUE', 'AIV_REDUCE_ISSUE'
+BLOCK = 'AIV_COMBINE_BLOCK'
 KERNEL = 'KERNEL_TIMING'
 STAMP = r'\d{8}_\d{6}(?:_\d+)?'
 LIMIT = 60_000  # Leave room for comment formatting and CRLF conversion.
@@ -105,11 +106,14 @@ def csv_events(path, rank):
         reader = csv.reader(f)
         names = next(reader, [])
         idx = [names.index(k) for k in ('rank', 'core', 'lane', 'family', 'start_cycle', 'end_cycle')]
+        block_col = names.index('pool_m_block') if 'pool_m_block' in names else None
+        yield 6 if block_col is not None else 5
         for row in reader:
             r, core, lane, family, start, end = (row[i] for i in idx)
             if int(r) != rank:
                 raise ValueError(f'CSV contains rank {r}, expected {rank}')
-            yield int(core), lane, family, int(start), int(end)
+            block = int(row[block_col]) if family == BLOCK and block_col is not None else None
+            yield int(core), lane, family, int(start), int(end), block
 
 
 def json_events(path, rank):
@@ -120,6 +124,7 @@ def json_events(path, rank):
         raise ValueError('JSON rank mismatch')
     if meta.get('cycles_per_us') != 1000:
         raise ValueError('Unsupported clock scale')
+    yield meta.get('timer_protocol', 5)
     events = data['traceEvents']
     processes, threads = {}, {}
     for e in events:
@@ -149,7 +154,8 @@ def json_events(path, rank):
             core, lane = tracks[e['pid'], e['tid']]
             family = e.get('args', {}).get('event_family') or re.sub(r'_\d+$', '', e['name'])
             start = round(e['ts'] * 1000)
-            yield core, lane, family, start, start + round(e['dur'] * 1000)
+            block = e.get('args', {}).get('pool_m_block') if family == BLOCK else None
+            yield core, lane, family, start, start + round(e['dur'] * 1000), block
 
 
 def merged(intervals):
@@ -171,13 +177,22 @@ def read_rank(path, rank):
     lanes = {(core, lane): {} for core in range(32) for lane in LANES}
     ranges = [defaultdict(list) for _ in range(32)]
     events = csv_events(path, rank) if path.suffix == '.csv' else json_events(path, rank)
-    for core, lane, family, start, end in events:
+    block_capture = next(events) == 6
+    blocks = {}
+    for core, lane, family, start, end, block in events:
         if end < start or start < 0 or (core, lane) not in lanes:
             raise ValueError('Invalid interval or lane')
         stats = lanes[core, lane].setdefault(family, [0, 0, start, end])
         stats[0] += 1
         stats[1] += end - start
         stats[2], stats[3] = min(stats[2], start), max(stats[3], end)
+        if family == BLOCK:
+            if lane != 'AIV1' or not isinstance(block, int) or block < 0:
+                raise ValueError('Invalid sender block ID or lane')
+            mask, first, last = blocks.get(block, (0, start, end))
+            if mask & (1 << core):
+                raise ValueError(f'Duplicate sender block {block} on core {core}')
+            blocks[block] = mask | (1 << core), min(first, start), max(last, end)
         if lane == 'AIV1' and family != KERNEL:
             group = 'parent' if family in (SEND, REDUCE) else 'wait' if family.endswith('_WAIT') else 'other'
             ranges[core][group].append((start, end))
@@ -193,28 +208,29 @@ def read_rank(path, rank):
     origin = min((s[2] for families in lanes.values() for s in families.values()), default=0)
     for c in range(32):
         groups = ranges[c]
-        parent, wait = merged(groups['parent']), merged(groups['wait'])
-        # |parent \ wait| = |parent U wait| - |wait|. Subtract only overlapping waits.
-        union = merged(parent + wait)
-        metrics = {
-            'parent': length(parent),
-            'send_issue': lanes[c, 'AIV1'].get(SEND, (0, 0))[1],
-            'reduce_issue': lanes[c, 'AIV1'].get(REDUCE, (0, 0))[1],
-        }
+        wait = merged(groups['wait'])
+        metrics = {'reduce_issue': lanes[c, 'AIV1'].get(REDUCE, (0, 0))[1]}
         if full:
             wall = lanes[c, 'AIV1'][KERNEL][1]
-            metrics.update(
-                wall=wall,
-                waits=length(wait),
-                parent_less_wait=length(union) - length(wait),
-                uncovered=wall - length(merged(union + groups['other'])),
-            )
-        send = lanes[c, 'AIV1'].get(SEND)
-        if send:
-            metrics['send_span'] = send[3] - send[2]
+            metrics.update(wall=wall, waits=length(wait))
+        if block_capture:
+            metrics['send_block'] = lanes[c, 'AIV1'].get(BLOCK, (0, 0))[1]
+        else:
+            parent = merged(groups['parent'])
+            metrics.update(parent=length(parent), send_issue=lanes[c, 'AIV1'].get(SEND, (0, 0))[1])
             if full:
-                metrics['post_send'] = lanes[c, 'AIV1'][KERNEL][3] - send[3]
+                union = merged(parent + wait)
+                metrics.update(
+                    parent_less_wait=length(union) - length(wait),
+                    uncovered=wall - length(merged(union + groups['other'])),
+                )
+        send = lanes[c, 'AIV1'].get(BLOCK if block_capture else SEND)
+        if send:
+            metrics['block_span' if block_capture else 'send_span'] = send[3] - send[2]
+            if full:
+                metrics['post_block' if block_capture else 'post_send'] = lanes[c, 'AIV1'][KERNEL][3] - send[3]
         lanes[c, 'metrics'] = metrics
+    lanes['blocks'] = blocks if block_capture else None
     return lanes, origin, full
 
 
@@ -339,6 +355,9 @@ def analyze(bs, traces, samples, directory, run):
     def lane(mode, r, c, kind):
         return data[mode][r][0][c, kind]
 
+    def sender(mode, rank):
+        return BLOCK if data[mode][rank][0]['blocks'] is not None else SEND
+
     vector_ranks = {}
     workloads = {}
     for mode in MODES:
@@ -352,15 +371,36 @@ def analyze(bs, traces, samples, directory, run):
                 for kind in ('AIV0', 'AIV1')
             )
         }
-        workloads[mode] = {r: sum(lane(mode, r, c, 'AIV1').get(SEND, (0,))[0] for c in range(32)) for r in paired}
+        workloads[mode] = {
+            r: sum(lane(mode, r, c, 'AIV1').get(sender(mode, r), (0,))[0] for c in range(32)) for r in paired
+        }
+        block_times = [
+            (last - first, r, block, first, last, mask)
+            for r in paired
+            for block, (mask, first, last) in (data[mode][r][0]['blocks'] or {}).items()
+        ]
+        if block_times:
+            cycles, r, block, first, last, mask = max(block_times)
+            us = [t[0] / 1000 for t in block_times]
+            origin = data[mode][r][1]
+            out.append(
+                f'{mode} M-block elapsed, first observed ready to last sender MTE3 completion on the same rank: '
+                f'n={len(us)} mean={mean(us):.3f} p50={percentile(us, 0.5):.3f} p95={percentile(us, 0.95):.3f} '
+                f'max={cycles / 1000:.3f} us (rank={r} block={block} active_cores={bin(mask).count("1")} '
+                f'ready_us={(first - origin) / 1000:.3f} done_us={(last - origin) / 1000:.3f})'
+            )
+        rows = sum(n for r, n in workloads[mode].items() if sender(mode, r) == SEND)
+        core_blocks = sum(n for r, n in workloads[mode].items() if sender(mode, r) == BLOCK)
         out.append(
-            f'{mode}: vector completion stamps on {len(vector_ranks[mode])}/{len(paired)} ranks; '
-            f'routed send rows={sum(workloads[mode].values())} on these paired ranks.'
+            f'{mode}: optional vector diagnostics on {len(vector_ranks[mode])}/{len(paired)} ranks; '
+            f'v5 row-issue records={rows}, v6 completed core-block records={core_blocks}.'
         )
     diff = vector_ranks['bf16'] ^ vector_ranks['mxfp8']
     if diff:
         out.append(f'! Completion instrumentation differs on ranks {ranks_text(diff)}; timer-on deltas are confounded.')
-    unequal = {r for r in paired if workloads['bf16'][r] != workloads['mxfp8'][r]}
+    unequal = {
+        r for r in paired if sender('bf16', r) == sender('mxfp8', r) and workloads['bf16'][r] != workloads['mxfp8'][r]
+    }
     if unequal:
         out.append(f'! Routed send counts differ across modes on ranks {ranks_text(unequal)}; compare per-call costs.')
     out.append(
@@ -370,12 +410,15 @@ def analyze(bs, traces, samples, directory, run):
         'parent',
         'parent_less_wait',
         'send_issue',
+        'send_block',
         'reduce_issue',
         'wall',
         'waits',
         'uncovered',
         'send_span',
         'post_send',
+        'block_span',
+        'post_block',
     ):
         pairs = [
             (lane('bf16', r, c, 'metrics').get(metric), lane('mxfp8', r, c, 'metrics').get(metric)) for r, c in keys
@@ -419,15 +462,18 @@ def analyze(bs, traces, samples, directory, run):
                 else:
                     row.append('-')
             out.append(' '.join(row))
-    out.append('RANK TABLE: rank; BF then MX: sendCalls reduceCalls meanParentUs meanParentLessWaitUs maxAIV1WallUs')
+    out.append(
+        'RANK TABLE: rank; BF then MX: sendRecords reduceCalls meanParentOrBlockUs meanParentLessWaitUs maxAIV1WallUs'
+    )
     for r in paired:
         row = [str(r)]
         for mode in MODES:
             metrics = [lane(mode, r, c, 'metrics') for c in range(32)]
-            counts = [sum(lane(mode, r, c, 'AIV1').get(f, (0,))[0] for c in range(32)) for f in (SEND, REDUCE)]
+            counts = [workloads[mode][r], sum(lane(mode, r, c, 'AIV1').get(REDUCE, (0,))[0] for c in range(32))]
+            metric = 'send_block' if sender(mode, r) == BLOCK else 'parent'
             values = [
-                mean(v['parent'] for v in metrics) / 1000,
-                mean(v['parent_less_wait'] for v in metrics) / 1000 if data[mode][r][2] else None,
+                mean(v[metric] for v in metrics) / 1000,
+                mean(v['parent_less_wait'] for v in metrics) / 1000 if 'parent_less_wait' in metrics[0] else None,
                 max(v['wall'] for v in metrics) / 1000 if data[mode][r][2] else None,
             ]
             row.extend([*map(str, counts), *map(fmt, values)])
@@ -437,11 +483,20 @@ def analyze(bs, traces, samples, directory, run):
     chosen = []
     for mode in MODES:
         full_keys = [(r, c) for r, c in keys if data[mode][r][2]]
-        metric = 'wall' if full_keys else 'parent'
-        r, c = max(full_keys or keys, key=lambda k: lane(mode, *k, 'metrics')[metric])
-        chosen.append((f'longest {mode} {metric}', r, c))
-    r, c = max(keys, key=lambda k: lane('mxfp8', *k, 'metrics')['parent'] - lane('bf16', *k, 'metrics')['parent'])
-    chosen.append(('largest paired parent increase', r, c))
+        if full_keys:
+            r, c = max(full_keys, key=lambda k: lane(mode, *k, 'metrics')['wall'])
+            chosen.append((f'longest {mode} wall', r, c))
+        else:
+            for metric in ('parent', 'send_block'):
+                visible = [(r, c) for r, c in keys if metric in lane(mode, r, c, 'metrics')]
+                if visible:
+                    r, c = max(visible, key=lambda k: lane(mode, *k, 'metrics')[metric])
+                    chosen.append((f'longest {mode} {metric}', r, c))
+    for metric in ('parent', 'send_block'):
+        common = [(r, c) for r, c in keys if all(metric in lane(m, r, c, 'metrics') for m in MODES)]
+        if common:
+            r, c = max(common, key=lambda k: lane('mxfp8', *k, 'metrics')[metric] - lane('bf16', *k, 'metrics')[metric])
+            chosen.append((f'largest paired {metric} increase', r, c))
     seen = set()
     for reason, r, c in chosen:
         out.append(f'CORE DETAIL {reason}: rank={r} node={r // 8} core={c}')
@@ -493,6 +548,7 @@ def main():
             'EP64 / 8 nodes x 8 ranks / 32 cores per rank. Focus BS256 and BS1024; 1000 device cycles per us.',
             'One timer-on capture per mode and case. Rank clocks independent. Pair by rank/core; compare durations only.',
             'parent = union of AIV1 SEND (AIV_COMBINE_ISSUE) and REDUCE (AIV_REDUCE_ISSUE) scopes.',
+            'v6 send_block = sum of core-local M-block windows, including interleaved work. block_span ends at the last MTE3 fence; post_block starts there. No sender per-row or isolated quantization timing.',
             'parent_less_wait = parent minus measured WAIT intersections. Excludes gaps; scalar issue proxy, not hardware busy time.',
             'waits = union of named waits; uncovered = kernel minus all recorded intervals. Uncovered is not necessarily idle.',
             'send_span = first send start to last send end including gaps. post_send = kernel end minus last send issue end.',

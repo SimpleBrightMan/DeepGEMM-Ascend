@@ -181,7 +181,7 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 ```bash
 cd /mnt/share/t00953803/DeepGEMM-Ascend
 bash scripts/run_ep64_fp8_combine.sh
-# 另采每个 rank 的 Timer v5 流水
+# 另采每个 rank 的 Timer v6 流水
 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
 # 复用共享盘上已编译的 _C 并采集流水
 SKIP_BUILD=1 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
@@ -191,7 +191,9 @@ SKIP_BUILD=1 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
 
 共享盘 `ep64_logs/<时间戳>/` 保存各节点的日志、逐 rank 样本和可选的 trace。汇总先对每个 rank 的 30 次无打点 kernel 求均值，再列出 64 个 rank 均值的平均值和极差（最大减最小）。每个 rank 的 trace JSON 按物理 AI Core 分组，前三行依次是 AIC、AIV0 和 AIV1，下面是本核实际出现的 combine 细分轨道。
 
-流水图隐藏 `KERNEL_TIMING` 和所有 `*_WAIT` 时间条。完整事件及其原始周期保存在 CSV 中。已有的 Timer v5 周期 CSV 可以在 CPU 上重新导出为该布局。
+发送侧的 `AIV_COMBINE_BLOCK` 每核、每个 routed M 块记录一条。起点是本核首次观察到该块 GMM2 的所有 N 块就绪，终点是本核最后一行发送后 MTE3→S 等待返回；它包含各行之间交错的工作。一个满块为 256 行，每个 AIV1 发 8 行。尾块只记录有行的核。发送侧不插入量化 V→S 等待。`pool_m_block` 是 rank 内的块号，同一块所有参与核的最晚终点给出该 rank 的发送完成时刻。接收端消费和 reduce 有各自的打点。
+
+流水图隐藏 `KERNEL_TIMING` 和所有 `*_WAIT` 时间条。完整事件及其原始周期保存在 CSV 中。已有的 Timer v5 和 v6 周期 CSV 均可在 CPU 上重新出图。
 
 ```bash
 python3 deep_gemm/mega/timer.py /path/to/rank0000_timer.csv --out-dir /tmp/grouped-traces
@@ -238,13 +240,13 @@ LL 模式默认将路由专家输出按 E4M3FN 量化，每 32 个通道使用�
 
 - `DG_LL_FP8_COMBINE=1` 启用 UB 原地量化和倒序向量归约。默认使用基础 MXFP8 路径。
 - `DG_MEGA_MOE_LL_COMBINE=bf16` 选择 BF16 对照。`half_bf16` 只发送 BF16 行的前半部分，供流量实验使用，输出不可用。
-- 传入 `timer=` 或使用 `--timer-dir` 时，按阶段记录 combine 的读入、量化、发送、接收、反量化归约和写回指令发出区间。设 `DG_LL_COMBINE_PROFILE_SYNC=1` 可额外采集向量完成与依赖等待。该诊断会插入 V→S 同步，测端到端性能时关闭打点。
+- 传入 `timer=` 或使用 `--timer-dir` 时，发送侧按 M 块记录就绪和发送完成，接收侧记录接收、反量化归约和写回。`DG_LL_COMBINE_PROFILE_SYNC=1` 额外采集接收端归约的向量完成与依赖等待。测端到端性能时关闭打点。
 
 EP64 启动器将主节点显式设置的这三个变量传给所有 worker。同一 EP 组应统一使用相同的 combine 格式。
 
 #### 单机 EP8：采集 Flash EP64 算量模拟的设备侧 timer
 
-设备源码基于官方 `main` 的 `fd5d22d`。此分支使用 v5 协议，采集和解码须使用同版本的 Python、C++ 扩展和 JIT 头文件。
+设备源码基于官方 `main` 的 `fd5d22d`。此分支采集 v6，解码器兼容 v5。设备缓冲区大小及启动参数与 v5 相同，可以复用此前匹配该分支的原生扩展；采集时更新 Python 和 JIT 头文件。
 真实 EP64 共 384 个 routed experts，每 rank 6 个。这里用实际 EP8、48 个 routed experts 保持每 rank 6 个，
 H5120 / I2304 / TopK6；exact balanced 路由下每专家收 BS 条。`shared=1` 是 Flash 配置，`shared=0` 只是附加对照。
 这是单机算量模拟，不是 EP64 通信、拓扑或端到端实测。用 8 张健康独占卡；两版各用独立 JIT 缓存和输出目录。

@@ -1,8 +1,8 @@
 #pragma once
 
 namespace AscendTimer {
-// Protocol v5 adds diagnostic waits and vector completions for combine.
-constexpr int TIMER_PROTOCOL_VERSION = 5;
+// v6 replaces the row-issue slot with a completed sender block. Keep the v5 buffer size.
+constexpr int TIMER_PROTOCOL_VERSION = 6;
 enum FixedTiming {
     KERNEL_TIMING_IDX,
     AIV_METADATA,
@@ -28,8 +28,9 @@ enum DynamicTimingType {
     AIV_SHARED_SWIGLU_ISSUE,
     AIV_COMBINE_WAIT,
     AIV_SHARED_GMM2_WAIT,
-    AIV_COMBINE_ISSUE,
+    AIV_COMBINE_BLOCK,
     AIV_REDUCE_ISSUE,
+    // Former per-row sender slots are reserved for the layout shared with v5.
     AIV_COMBINE_LOAD_ISSUE,
     AIV_COMBINE_QUANT_ISSUE,
     AIV_COMBINE_PUSH_ISSUE,

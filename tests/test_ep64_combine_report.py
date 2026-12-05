@@ -35,6 +35,28 @@ def write_trace(path, rank):
 
 
 class ReportTests(unittest.TestCase):
+    def test_block_completion_follows_last_participating_core(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stamp = '20261205_120000'
+            files = {}
+            for mode in report.MODES:
+                path = capture(root, stamp, 256, mode, 0)
+                files[256, mode, 0] = {'csv': path}
+                with path.open('w', newline='') as f:
+                    w = csv.writer(f)
+                    w.writerow(('rank', 'core', 'lane', 'family', 'start_cycle', 'end_cycle', 'pool_m_block'))
+                    for core in range(32):
+                        for lane in report.LANES:
+                            w.writerow((0, core, lane, report.KERNEL, 1000, 2000, ''))
+                        w.writerow((0, core, 'AIV1', report.BLOCK, 1100 + core, 1300 + core, 0))
+                    w.writerow((0, 0, 'AIV1', report.BLOCK, 1500, 1800, 2))
+                    w.writerow((0, 1, 'AIV1', report.BLOCK, 1512, 1900, 2))
+            result = '\n'.join(report.analyze(256, files, {}, root, stamp))
+            self.assertIn('n=2 mean=0.316', result)
+            self.assertIn('max=0.400 us (rank=0 block=2 active_cores=2 ready_us=0.500 done_us=0.900)', result)
+            self.assertIn('v5 row-issue records=0, v6 completed core-block records=34', result)
+
     def test_overlapping_waits_and_nested_events(self):
         with TemporaryDirectory() as d:
             path = Path(d) / 'trace.csv'

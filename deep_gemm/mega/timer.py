@@ -9,12 +9,12 @@ import sys
 
 
 # Keep in sync with include/deep_gemm/mega_moe_timer.hpp.
-TIMER_PROTOCOL_VERSION = 5
+TIMER_PROTOCOL_VERSION = 6
 FIXED_NAMES = [
     'KERNEL_TIMING', 'AIV_METADATA', 'AIC_METADATA_WAIT', 'AIC_END_SYNC',
     'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC',
 ]
-DYNAMIC_NAMES = [
+DYNAMIC_NAMES_V5 = [
     'AIV_DISPATCH_WAIT', 'AIV_DISPATCH_ISSUE', 'AIV_DISPATCH_SYNC',
     'AIV_GMM1_PROLOGUE_ISSUE', 'AIV_GMM2_PROLOGUE_ISSUE', 'AIC_GMM1_WAIT',
     'AIC_GMM2_WAIT', 'AIC_GMM1_ISSUE', 'AIC_GMM2_ISSUE', 'AIC_SHARED_GMM1_ISSUE',
@@ -25,6 +25,8 @@ DYNAMIC_NAMES = [
     'AIV_COMBINE_QUANT_READY_WAIT', 'AIV_COMBINE_QUANT_VECTOR',
     'AIV_COMBINE_REDUCE_READY_WAIT', 'AIV_COMBINE_REDUCE_VECTOR',
 ]
+BLOCK_SEND = 'AIV_COMBINE_BLOCK'
+DYNAMIC_NAMES = [BLOCK_SEND if name == 'AIV_COMBINE_ISSUE' else name for name in DYNAMIC_NAMES_V5]
 MAX_DYNAMIC_ITER = 8192
 N_CORE_COUNT = 96
 COUNTERS_PER_CORE = ((len(FIXED_NAMES) + len(DYNAMIC_NAMES) * MAX_DYNAMIC_ITER) * 2 + 15) // 16 * 16
@@ -42,6 +44,7 @@ AIV_BOTH = {
     'AIV_COMBINE_REDUCE_READY_WAIT', 'AIV_COMBINE_REDUCE_VECTOR',
 }
 COMBINE_TRACKS = {
+    BLOCK_SEND: (5, 'M block send complete'),
     'AIV_COMBINE_LOAD_ISSUE': (1, 'sender load'),
     'AIV_COMBINE_QUANT_ISSUE': (3, 'quantize issue'),
     'AIV_COMBINE_QUANT_VECTOR': (4, 'quantize completion'),
@@ -60,6 +63,8 @@ def allocate_timer(device):
 
 
 def category(family):
+    if family == BLOCK_SEND:
+        return 'block_send_completion'
     if family.endswith('_VECTOR'):
         return 'diagnostic_vector_completion'
     if family.endswith('_ISSUE'):
@@ -74,14 +79,18 @@ def category(family):
 def decode(raw, rank=0):
     if len(raw) != TOTAL_BUFFER_SIZE:
         raise ValueError(f'rank {rank}: expected {TOTAL_BUFFER_SIZE} int64 values for timer v{TIMER_PROTOCOL_VERSION}, got {len(raw)}')
+    version = int(raw[VERSION_OFFSET])
+    if version not in (5, TIMER_PROTOCOL_VERSION):
+        raise ValueError(f'rank {rank}: unsupported timer version {version}')
+    dynamic_names = DYNAMIC_NAMES_V5 if version == 5 else DYNAMIC_NAMES
     events = []
     for lane in range(N_CORE_COUNT):
         core, lane_idx = divmod(lane, len(LANES))
         base = lane * COUNTERS_PER_CORE
         count_base = N_TIMING_COUNTER + lane * DYNAMIC_ITER_PER_CORE
-        version = int(raw[base + VERSION_OFFSET])
-        if version != TIMER_PROTOCOL_VERSION:
-            raise ValueError(f'rank {rank} lane {lane}: timer version {version}, expected {TIMER_PROTOCOL_VERSION}; '
+        lane_version = int(raw[base + VERSION_OFFSET])
+        if lane_version != version:
+            raise ValueError(f'rank {rank} lane {lane}: timer version {lane_version}, expected {version}; '
                              'check that the kernel finished and the wheel/JIT headers match the decoder')
         first, last = int(raw[base]), int(raw[base + 1])
         if not 0 < first <= last:
@@ -109,34 +118,37 @@ def decode(raw, rank=0):
 
         for slot, family in enumerate(FIXED_NAMES):
             record(family, -1, slot, optional=slot != 0)
-        for event_type, family in enumerate(DYNAMIC_NAMES):
+        for event_type, family in enumerate(dynamic_names):
             count = int(raw[count_base + event_type])
             if not 0 <= count <= MAX_DYNAMIC_ITER:
                 raise ValueError(f'rank {rank} lane {lane}: {family} count {count} exceeds capacity '
                                  f'{MAX_DYNAMIC_ITER} or is invalid; refusing a truncated trace')
             offset = len(FIXED_NAMES) + event_type * MAX_DYNAMIC_ITER
             for index in range(count):
-                record(family, index, offset + index)
+                record(family, index, offset + index, optional=family == BLOCK_SEND)
     return events
 
 
 def export_trace(raw, directory, rank=0, file_tag=''):
     """Write a lossless cycle CSV and compact Chrome/Perfetto JSON for one rank."""
     events = decode(raw, rank)
+    version = int(raw[VERSION_OFFSET])
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     stem = f'rank{rank:04d}_timer' + (f'_{file_tag}' if file_tag else '')
     with (directory / f'{stem}.csv').open('w', encoding='utf-8', newline='') as out:
         writer = csv.writer(out)
-        writer.writerow(('rank', 'core', 'lane', 'family', 'local_index', 'start_cycle', 'end_cycle', 'category'))
+        header = ('rank', 'core', 'lane', 'family', 'local_index', 'start_cycle', 'end_cycle', 'category')
+        writer.writerow((*header, 'pool_m_block') if version == 6 else header)
         for event in events:
-            writer.writerow((*event, category(event[3])))
+            row = (*event, category(event[3]))
+            writer.writerow((*row, event[4] if event[3] == BLOCK_SEND else '') if version == 6 else row)
 
-    write_trace_json(events, directory / f'{stem}.json', rank)
+    write_trace_json(events, directory / f'{stem}.json', rank, version)
     return len(events)
 
 
-def write_trace_json(events, path, rank):
+def write_trace_json(events, path, rank, version=TIMER_PROTOCOL_VERSION):
     """One viewer process per physical core, three main threads followed by optional detail tracks."""
     origin = min(event[-2] for event in events)
     cores = N_CORE_COUNT // len(LANES)
@@ -183,16 +195,18 @@ def write_trace_json(events, path, rank):
             name = family if index < 0 else f'{family}_{index}'
             track = COMBINE_TRACKS.get(family, (0, ''))[0]
             pid, tid = track_ids(core, LANES.index(lane), track)
-            write_event(dict(ph='X', name=name, cat=category(family), pid=pid, tid=tid,
-                             args=dict(event_family=family, lane_iteration=index) if track else {},
+            args = dict(event_family=family, lane_iteration=index) if track else {}
+            if family == BLOCK_SEND:
+                args = dict(event_family=family, pool_m_block=index)
+            write_event(dict(ph='X', name=name, cat=category(family), pid=pid, tid=tid, args=args,
                              ts=(start - origin) / CYCLES_PER_US, dur=(end - start) / CYCLES_PER_US))
             visible_count += 1
         out.write('],"metadata":')
-        json.dump(dict(timer_protocol=TIMER_PROTOCOL_VERSION, cycles_per_us=CYCLES_PER_US,
+        json.dump(dict(timer_protocol=version, cycles_per_us=CYCLES_PER_US,
                        rank=rank, origin_cycle=origin, clock='rank-relative; not synchronized across ranks',
                        issue='Scalar command issue, not hardware completion',
                        vector_completion='Diagnostic PIPE_V -> PIPE_S wait after draining dependencies; serializes overlap',
-                       index='sequence within this lane and event family, not a global tile ID'),
+                       index='AIV_COMBINE_BLOCK uses the rank-local routed pool M-block ID; other events use lane-local sequence'),
                   out, separators=(',', ':'))
         out.write('}\n')
     return visible_count
@@ -201,17 +215,19 @@ def write_trace_json(events, path, rank):
 def regroup_csv(path, out_dir):
     events = []
     with path.open(encoding='utf-8-sig', newline='') as stream:
-        for row in csv.DictReader(stream):
+        reader = csv.DictReader(stream)
+        version = 6 if 'pool_m_block' in (reader.fieldnames or ()) else 5
+        for row in reader:
             events.append((int(row['rank']), int(row['core']), row['lane'], row['family'],
                            int(row['local_index']), int(row['start_cycle']), int(row['end_cycle'])))
     if not events or len({event[0] for event in events}) != 1:
         raise ValueError('Expected a nonempty, single-rank timer CSV')
     out_dir.mkdir(parents=True, exist_ok=True)
-    return write_trace_json(events, out_dir / path.with_suffix('.json').name, events[0][0])
+    return write_trace_json(events, out_dir / path.with_suffix('.json').name, events[0][0], version)
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Export a core-grouped trace from a timer v5 buffer or its cycle CSV')
+    parser = argparse.ArgumentParser(description='Export a core-grouped trace from a timer v5/v6 buffer or its cycle CSV')
     parser.add_argument('raw', type=Path, help='little-endian int64 snapshot or rank timer .csv')
     parser.add_argument('--out-dir', required=True, type=Path)
     parser.add_argument('--rank', default=0, type=int)
