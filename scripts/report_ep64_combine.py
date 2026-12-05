@@ -1,4 +1,4 @@
-"""Summarize the latest EP64 MXFP8 captures for BS256 and BS1024, on CPU."""
+"""Summarize the latest paired EP64 BF16/MXFP8 captures for BS256 and BS1024, on CPU."""
 
 import argparse
 import csv
@@ -76,22 +76,27 @@ def choose_runs(root, requested):
     runs = find_runs(root)
     if requested and requested not in runs:
         raise ValueError(f'No timer run {requested!r} in {root}')
-    selected, fallback, inspected = {}, {}, []
+    selected, fallback, one_mode = {}, {}, {}
+    inspected = []
     for name in [requested] if requested else sorted(runs, reverse=True):
         directory, folders = runs[name]
         files = inventory(folders, 'timer')
         result = (name, directory, folders, files)
-        counts = {}
+        pairs = {}
         for bs in BATCHES:
-            counts[bs] = sum((bs, 'mxfp8', r) in files for r in RANKS)
-            if counts[bs]:
+            if any(key[0] == bs for key in files):
+                one_mode.setdefault(bs, result)
+            pairs[bs] = sum(all((bs, m, r) in files for m in MODES) for r in RANKS)
+            if pairs[bs]:
                 fallback.setdefault(bs, result)
-                if requested or counts[bs] == 64:
-                    selected.setdefault(bs, result)
-        inspected.append((name, counts))
+            if requested or pairs[bs] == 64:
+                selected.setdefault(bs, result)
+        inspected.append((name, pairs))
         if len(selected) == len(BATCHES):
             break
     for bs, result in fallback.items():
+        selected.setdefault(bs, result)
+    for bs, result in one_mode.items():
         selected.setdefault(bs, result)
     return selected, inspected
 
@@ -102,7 +107,7 @@ def csv_events(path, rank):
         names = next(reader, [])
         idx = [names.index(k) for k in ('rank', 'core', 'lane', 'family', 'start_cycle', 'end_cycle')]
         block_col = names.index('pool_m_block') if 'pool_m_block' in names else None
-        yield 7 if 'timer_protocol' in names else 6 if block_col is not None else 5
+        yield 6 if block_col is not None else 5
         for row in reader:
             r, core, lane, family, start, end = (row[i] for i in idx)
             if int(r) != rank:
@@ -172,7 +177,7 @@ def read_rank(path, rank):
     lanes = {(core, lane): {} for core in range(32) for lane in LANES}
     ranges = [defaultdict(list) for _ in range(32)]
     events = csv_events(path, rank) if path.suffix == '.csv' else json_events(path, rank)
-    block_capture = next(events) >= 6
+    block_capture = next(events) == 6
     blocks = {}
     for core, lane, family, start, end, block in events:
         if end < start or start < 0 or (core, lane) not in lanes:
@@ -255,9 +260,9 @@ def read_samples(path):
     return values
 
 
-def report_samples(out, samples, bs, issues, modes=MODES):
+def report_samples(out, samples, bs, issues):
     both = {}
-    for mode in modes:
+    for mode in MODES:
         by_rank = {}
         for r in sorted(RANKS):
             p = samples.get((bs, mode, r), {}).get('csv')
@@ -267,7 +272,7 @@ def report_samples(out, samples, bs, issues, modes=MODES):
                 except (OSError, ValueError, KeyError, csv.Error) as e:
                     issues.append(f'{p.name}: {e}')
         both[mode] = by_rank
-    paired = sorted(set.intersection(*(set(both[m]) for m in modes)))
+    paired = sorted(both['bf16'].keys() & both['mxfp8'].keys())
     out.append(
         f'MSPROF timer-off, 30 launches. Common ranks={len(paired)}/64; missing={ranks_text(RANKS - set(paired))}'
     )
@@ -276,7 +281,7 @@ def report_samples(out, samples, bs, issues, modes=MODES):
     out.append(
         'mode rankMean rankMeanRange iterMaxP50 iterMaxP95 iterMaxP99 iterRangeP50 iterRangeP95 worstRange iter fastRank slowRank'
     )
-    for mode in modes:
+    for mode in MODES:
         data = both[mode]
         rank_means = [mean(data[r]) for r in paired]
         maxima, spreads = [], []
@@ -311,13 +316,9 @@ def report_samples(out, samples, bs, issues, modes=MODES):
 def analyze(bs, traces, samples, directory, run):
     out = [f'===== BS{bs} run={run} =====']
     issues = []
-    # Retain the comparison for historical paired captures.
-    mx_ranks = {r for r in RANKS if (bs, 'mxfp8', r) in traces}
-    modes = MODES if mx_ranks and all((bs, 'bf16', r) in traces for r in mx_ranks) else ('mxfp8',)
-    comparison = len(modes) == 2
-    report_samples(out, samples, bs, issues, modes)
-    data = {mode: {} for mode in modes}
-    for mode in modes:
+    report_samples(out, samples, bs, issues)
+    data = {mode: {} for mode in MODES}
+    for mode in MODES:
         counts = defaultdict(int)
         for r in sorted(RANKS):
             options = traces.get((bs, mode, r), {})
@@ -344,9 +345,8 @@ def analyze(bs, traces, samples, directory, run):
                     if re.search(r'\btokens=\s*' + str(bs) + r'\b', line):
                         out.append(f'{mode} node0: {line.strip()[:650]}')
                         break
-    paired = sorted(set.intersection(*(set(data[m]) for m in modes)))
-    coverage = 'paired' if comparison else 'MXFP8'
-    out.append(f'TRACE {coverage} ranks={len(paired)}/64; file errors/fallbacks={len(issues)}')
+    paired = sorted(data['bf16'].keys() & data['mxfp8'].keys())
+    out.append(f'TRACE paired ranks={len(paired)}/64; file errors/fallbacks={len(issues)}')
     out.extend('! ' + s[:240] for s in issues[:8])
     if not paired:
         return out
@@ -360,7 +360,7 @@ def analyze(bs, traces, samples, directory, run):
 
     vector_ranks = {}
     workloads = {}
-    for mode in modes:
+    for mode in MODES:
         vector_ranks[mode] = {
             r
             for r in paired
@@ -380,35 +380,6 @@ def analyze(bs, traces, samples, directory, run):
             for block, (mask, first, last) in (data[mode][r][0]['blocks'] or {}).items()
         ]
         if block_times:
-            milestones = defaultdict(list)
-            send_by_half = defaultdict(list)
-            for rank in paired:
-                lanes, origin, full = data[mode][rank]
-                blocks = lanes['blocks']
-                if blocks is not None:
-                    send_by_half[(rank % 8) // 4].append(
-                        mean(lanes[c, 'metrics']['send_block'] for c in range(32)) / 1000
-                    )
-                if not full or not blocks or 0 not in blocks:
-                    continue
-                starts = [
-                    lanes[c, 'AIC']['AIC_GMM2_ISSUE'][2] for c in range(32) if 'AIC_GMM2_ISSUE' in lanes[c, 'AIC']
-                ]
-                if starts:
-                    milestones['first_gmm2_issue'].append((min(starts) - origin) / 1000)
-                milestones['block0_ready'].append((blocks[0][1] - origin) / 1000)
-                milestones['block0_send_done'].append((blocks[0][2] - origin) / 1000)
-                milestones['all_send_done'].append((max(b[2] for b in blocks.values()) - origin) / 1000)
-            for half, times in sorted(send_by_half.items()):
-                out.append(
-                    f'{mode} local_rank={4 * half}-{4 * half + 3}: n={len(times)} ranks, '
-                    f'sum of sender block windows us/lane, rankMean={mean(times):.3f} rankP95={percentile(times, 0.95):.3f}'
-                )
-            for label, times in milestones.items():
-                out.append(
-                    f'{mode} {label}: n={len(times)} rank-local us from kernel origin, '
-                    f'p50={percentile(times, 0.5):.3f} p95={percentile(times, 0.95):.3f}'
-                )
             cycles, r, block, first, last, mask = max(block_times)
             us = [t[0] / 1000 for t in block_times]
             origin = data[mode][r][1]
@@ -422,28 +393,19 @@ def analyze(bs, traces, samples, directory, run):
         core_blocks = sum(n for r, n in workloads[mode].items() if sender(mode, r) == BLOCK)
         out.append(
             f'{mode}: optional vector diagnostics on {len(vector_ranks[mode])}/{len(paired)} ranks; '
-            f'v5 row-issue records={rows}, completed sender core-block records={core_blocks}.'
+            f'v5 row-issue records={rows}, v6 completed core-block records={core_blocks}.'
         )
-    if comparison:
-        diff = vector_ranks['bf16'] ^ vector_ranks['mxfp8']
-        if diff:
-            out.append(
-                f'! Completion instrumentation differs on ranks {ranks_text(diff)}; timer-on deltas are confounded.'
-            )
-        unequal = {
-            r
-            for r in paired
-            if sender('bf16', r) == sender('mxfp8', r) and workloads['bf16'][r] != workloads['mxfp8'][r]
-        }
-        if unequal:
-            out.append(
-                f'! Routed send counts differ across modes on ranks {ranks_text(unequal)}; compare per-call costs.'
-            )
-        out.append(
-            'AIV1 same rank/core pairs, us/lane. metric n BFmean MXmean delta(MX-BF) delta% BFp95 MXp95 pairedDeltaP95'
-        )
-    else:
-        out.append('AIV1 MXFP8, us/lane. metric n mean p95')
+    diff = vector_ranks['bf16'] ^ vector_ranks['mxfp8']
+    if diff:
+        out.append(f'! Completion instrumentation differs on ranks {ranks_text(diff)}; timer-on deltas are confounded.')
+    unequal = {
+        r for r in paired if sender('bf16', r) == sender('mxfp8', r) and workloads['bf16'][r] != workloads['mxfp8'][r]
+    }
+    if unequal:
+        out.append(f'! Routed send counts differ across modes on ranks {ranks_text(unequal)}; compare per-call costs.')
+    out.append(
+        'AIV1 same rank/core pairs, us/lane. metric n BFmean MXmean delta(MX-BF) delta% BFp95 MXp95 pairedDeltaP95'
+    )
     for metric in (
         'parent',
         'parent_less_wait',
@@ -458,15 +420,6 @@ def analyze(bs, traces, samples, directory, run):
         'block_span',
         'post_block',
     ):
-        if not comparison:
-            vals = [
-                lane('mxfp8', r, c, 'metrics')[metric] / 1000
-                for r, c in keys
-                if metric in lane('mxfp8', r, c, 'metrics')
-            ]
-            if vals:
-                out.append(f'{metric} {len(vals)} {mean(vals):.3f} {percentile(vals, 0.95):.3f}')
-            continue
         pairs = [
             (lane('bf16', r, c, 'metrics').get(metric), lane('mxfp8', r, c, 'metrics').get(metric)) for r, c in keys
         ]
@@ -491,11 +444,11 @@ def analyze(bs, traces, samples, directory, run):
         'FAMILIES by lane. Each mode: observed calls / mean us per lane / mean ns per call / p95 us per lane; dash=absent.'
     )
     for kind in ('AIV1', 'AIV0', 'AIC'):
-        by_mode = {m: [lane(m, r, c, kind) for r, c in keys] for m in modes}
+        by_mode = {m: [lane(m, r, c, kind) for r, c in keys] for m in MODES}
         families = sorted({f for rows in by_mode.values() for row in rows for f in row} - {KERNEL})
         for family in families:
             row = [kind, family]
-            for mode in modes:
+            for mode in MODES:
                 # Filtered JSON provides no native WAIT measurements, even for other cores of its rank.
                 valid = [
                     s for (r, _), s in zip(keys, by_mode[mode]) if not family.endswith('_WAIT') or data[mode][r][2]
@@ -510,11 +463,11 @@ def analyze(bs, traces, samples, directory, run):
                     row.append('-')
             out.append(' '.join(row))
     out.append(
-        f'RANK TABLE: rank; {", ".join(modes)}: sendRecords reduceCalls meanParentOrBlockUs meanParentLessWaitUs maxAIV1WallUs'
+        'RANK TABLE: rank; BF then MX: sendRecords reduceCalls meanParentOrBlockUs meanParentLessWaitUs maxAIV1WallUs'
     )
     for r in paired:
         row = [str(r)]
-        for mode in modes:
+        for mode in MODES:
             metrics = [lane(mode, r, c, 'metrics') for c in range(32)]
             counts = [workloads[mode][r], sum(lane(mode, r, c, 'AIV1').get(REDUCE, (0,))[0] for c in range(32))]
             metric = 'send_block' if sender(mode, r) == BLOCK else 'parent'
@@ -528,7 +481,7 @@ def analyze(bs, traces, samples, directory, run):
 
     # Correlate the same physical core's three lanes without aligning different rank clocks.
     chosen = []
-    for mode in modes:
+    for mode in MODES:
         full_keys = [(r, c) for r, c in keys if data[mode][r][2]]
         if full_keys:
             r, c = max(full_keys, key=lambda k: lane(mode, *k, 'metrics')['wall'])
@@ -539,14 +492,11 @@ def analyze(bs, traces, samples, directory, run):
                 if visible:
                     r, c = max(visible, key=lambda k: lane(mode, *k, 'metrics')[metric])
                     chosen.append((f'longest {mode} {metric}', r, c))
-    if comparison:
-        for metric in ('parent', 'send_block'):
-            common = [(r, c) for r, c in keys if all(metric in lane(m, r, c, 'metrics') for m in modes)]
-            if common:
-                r, c = max(
-                    common, key=lambda k: lane('mxfp8', *k, 'metrics')[metric] - lane('bf16', *k, 'metrics')[metric]
-                )
-                chosen.append((f'largest paired {metric} increase', r, c))
+    for metric in ('parent', 'send_block'):
+        common = [(r, c) for r, c in keys if all(metric in lane(m, r, c, 'metrics') for m in MODES)]
+        if common:
+            r, c = max(common, key=lambda k: lane('mxfp8', *k, 'metrics')[metric] - lane('bf16', *k, 'metrics')[metric])
+            chosen.append((f'largest paired {metric} increase', r, c))
     seen = set()
     for reason, r, c in chosen:
         out.append(f'CORE DETAIL {reason}: rank={r} node={r // 8} core={c}')
@@ -555,7 +505,7 @@ def analyze(bs, traces, samples, directory, run):
             continue
         seen.add((r, c))
         out.append('mode/lane family calls sum_us first_us last_us (rank-local origin for this capture)')
-        for mode in modes:
+        for mode in MODES:
             origin = data[mode][r][1]
             for kind in LANES:
                 for f, (n, total, a, b) in sorted(lane(mode, r, c, kind).items(), key=lambda item: item[1][2]):
@@ -609,16 +559,14 @@ def main():
             'Wire format reference H5120: 10240 B BF16 or 5280 B MXFP8 per routed send. Trace contains no packet counts or peer addresses.',
         ]
         lines.append(
-            'Newest timer-run inventory (timestamp, MXFP8 ranks BS256/BS1024): '
+            'Newest timer-run inventory (timestamp, paired ranks BS256/BS1024): '
             + '; '.join(f'{n} {p[256]}/{p[1024]}' for n, p in inspected[:5])
         )
         for bs in BATCHES:
             if bs not in selected:
-                lines.append(f'BS{bs}: no MXFP8 trace found.')
+                lines.append(f'BS{bs}: no same-run BF16/MXFP8 rank pair found.')
                 continue
             run, directory, folders, traces = selected[bs]
-            if inspected and run != inspected[0][0]:
-                lines.append(f'BS{bs} uses an older capture ({run}); the newest timer run is {inspected[0][0]}.')
             samples = inventory(folders, 'samples')
             print(f'Reading run {run} BS{bs} ...', flush=True)
             lines.extend(analyze(bs, traces, samples, directory, run))
@@ -626,7 +574,7 @@ def main():
             lines.append(
                 'No target trace files found. Check --root / LOG_DIR and whether a capture with ENABLE_TIMER=1 exists.'
             )
-        label = max((v[0] for v in selected.values()), default='no-mxfp8-traces')
+        label = max((v[0] for v in selected.values()), default='no-paired-traces')
         write_parts(args.out_dir or args.root / 'reports', label, lines)
     except (OSError, ValueError) as e:
         parser.exit(1, f'EP64 trace report: {e}\n')

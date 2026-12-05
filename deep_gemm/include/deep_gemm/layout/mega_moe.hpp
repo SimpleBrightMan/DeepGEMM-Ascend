@@ -10,10 +10,6 @@ namespace deep_gemm::mega_moe::layout {
 
 enum class CombineWireFormat { BFloat16, HalfBFloat16, MxFp8, MxFp8Optimized };
 
-__aicore__ constexpr bool uses_aiv0_quant(CombineWireFormat format, uint32_t hidden) {
-    return format == CombineWireFormat::MxFp8Optimized and hidden == 5120;
-}
-
 constexpr uint32_t kCombineMxGroup = 32;
 constexpr uint32_t kCombineScaleScratchBytes = 256;
 

@@ -176,14 +176,15 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 
 #### 共享盘和 `deepep_test` 容器的 EP64 对照
 
-在 `141.61.54.180` 宿主机上进入共享 checkout。启动器只运行 MXFP8，使用 Flash 配置和 balanced 路由。H=5120 时，FIX 把 routed GMM2 的 32×128 BF16 切片写入 AIV0。AIV0 在原 256 KiB UB 内完成量化，用 MTE3 分别写回每行的 128 B data 和 4 B scale，一个 N-tile 的写回完成后发布 ready。AIV1 等齐 20 个 N-tile，每行发送一次 5,280 B。LL 调度的额外 GMM1 lookahead 为 0。
+在 `141.61.54.180` 宿主机上进入共享 checkout。默认依次测 BF16 和优化 MXFP8，使用 Flash 配置、balanced 路由、BS64、BS256 和 BS1024。
 
 ```bash
 cd /mnt/share/t00953803/DeepGEMM-Ascend
-# 首轮构建 _C，对照 AIV1 整行 MXFP8，核对所有 rank 接收的 data、scale 和最终输出。
-BS_LIST="256 1024" SKIP_BUILD=0 CHECK_AIV0_QUANT=1 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
-# 无 timer 的性能运行
-BS_LIST="256 1024" SKIP_BUILD=1 ENABLE_TIMER=0 bash scripts/run_ep64_fp8_combine.sh
+bash scripts/run_ep64_fp8_combine.sh
+# 另采每个 rank 的 Timer v6 流水
+ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
+# 复用共享盘上已编译的 _C 并采集流水
+SKIP_BUILD=1 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
 ```
 
 默认 `SKIP_BUILD=0`，启动器每次在 node0 容器内执行一次 `build_ext --inplace` 增量构建。设为 `1` 时，node0 直接导入并核对共享 checkout 中的 `_C`，成功后再通过 SSH 和 `docker exec` 在 8 个容器内各启动 8 个进程。设备 kernel 在首次遇到新形状或 JIT 缓存未命中时仍会编译。构建和 worker 使用 HTTP/HTTPS 代理 `http://141.1.171.5:55667`。容器内 JIT 缓存和 GCC 12 兼容头分别位于 `/tmp/dg_jit_cache_ep64` 和 `/tmp/dg_stdlib_shim`。可用 `PROFILE_SYNC=1 ENABLE_TIMER=1` 采带向量完成等待的诊断流水。
@@ -192,7 +193,7 @@ BS_LIST="256 1024" SKIP_BUILD=1 ENABLE_TIMER=0 bash scripts/run_ep64_fp8_combine
 
 发送侧的 `AIV_COMBINE_BLOCK` 每核、每个 routed M 块记录一条。起点是本核首次观察到该块 GMM2 的所有 N 块就绪，终点是本核最后一行发送后 MTE3→S 等待返回；它包含各行之间交错的工作。一个满块为 256 行，每个 AIV1 发 8 行。尾块只记录有行的核。发送侧不插入量化 V→S 等待。`pool_m_block` 是 rank 内的块号，同一块所有参与核的最晚终点给出该 rank 的发送完成时刻。接收端消费和 reduce 有各自的打点。
 
-Timer v10 的 `AIV0_COMBINE_QUANT_TILE` 每个有效 GMM2 N-tile 一条，从提交首个 FIX 等待到 MTE3 发布 ready 完成。流水图隐藏 `KERNEL_TIMING` 和所有 `*_WAIT` 时间条。CSV 保存原始周期，支持从 v5、v6 和 v10 重新出图。
+流水图隐藏 `KERNEL_TIMING` 和所有 `*_WAIT` 时间条。完整事件及其原始周期保存在 CSV 中。已有的 Timer v5 和 v6 周期 CSV 均可在 CPU 上重新出图。
 
 ```bash
 python3 deep_gemm/mega/timer.py /path/to/rank0000_timer.csv --out-dir /tmp/grouped-traces
@@ -204,7 +205,7 @@ python3 deep_gemm/mega/timer.py /path/to/rank0000_timer.csv --out-dir /tmp/group
 python3 scripts/report_ep64_combine.py
 ```
 
-脚本对两个 BS 独立查找最近一次有 64 个 MXFP8 rank 文件的采集。如果只有部分 rank，会列出缺失范围。默认读 `ep64_logs`，也可指定 `--root` 或用 `--run` 固定时间戳。报告优先读完整周期 CSV，只有 JSON 时会注明不可恢复的指标；同一批次的 msprof CSV 用于计算无 kernel 打点的逐轮慢 rank 耗时和极差。
+脚本对两个 BS 独立查找最近一次两种格式都包含 64 个 rank 文件的采集。如果只有部分 rank，会列出缺失范围，并在同一次采集的共有 rank 上比较。默认读 `ep64_logs`，也可指定 `--root` 或用 `--run` 固定时间戳。报告优先读完整周期 CSV，只有 JSON 时会注明不可恢复的指标；同一批次的 msprof CSV 用于计算无 kernel 打点的逐轮慢 rank 耗时和极差。
 
 终端会打印 `ep64_logs/reports/` 下本次 TXT 文件的路径和字节数。按文件编号复制到评论即可，每份最多 60,000 字节，最多三份。
 
@@ -245,7 +246,7 @@ EP64 启动器将主节点显式设置的这三个变量传给所有 worker。�
 
 #### 单机 EP8：采集 Flash EP64 算量模拟的设备侧 timer
 
-此分支采集 v10，计时缓冲区和 v6 同尺寸。首次运行先构建本分支的原生扩展，以便读取接收行做数值对照。
+设备源码基于官方 `main` 的 `fd5d22d`。此分支采集 v6，解码器兼容 v5。设备缓冲区大小及启动参数与 v5 相同，可以复用此前匹配该分支的原生扩展；采集时更新 Python 和 JIT 头文件。
 真实 EP64 共 384 个 routed experts，每 rank 6 个。这里用实际 EP8、48 个 routed experts 保持每 rank 6 个，
 H5120 / I2304 / TopK6；exact balanced 路由下每专家收 BS 条。`shared=1` 是 Flash 配置，`shared=0` 只是附加对照。
 这是单机算量模拟，不是 EP64 通信、拓扑或端到端实测。用 8 张健康独占卡；两版各用独立 JIT 缓存和输出目录。
