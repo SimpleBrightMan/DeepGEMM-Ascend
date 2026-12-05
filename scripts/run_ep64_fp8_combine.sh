@@ -1,14 +1,21 @@
 #!/usr/bin/env bash
 # Launch from the node0 host. All containers see the same checkout and results.
+# --quant-ab compares grouped and staged MXFP8 and writes quant-ep64.txt.
 # SEND_AB=1 collects BS256 real/replay sender traces with row-owner offsets 0 and 16.
 # DG_LL_COMBINE_OPTIMIZED_SEND=0 selects the original real BS256 MXFP8 sender.
 set -eo pipefail
+
+if [[ ${1:-} == --quant-ab ]]; then
+    export REPO_DIR="${REPO_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
+    export BS_LIST="${BS_LIST:-256 1024}" MXFP8_ONLY=1 SEND_AB=0 DG_LL_COMBINE_OPTIMIZED_SEND=1
+fi
 
 nodes=(141.61.54.180 141.61.54.176 141.61.54.172 141.61.54.168
        141.61.54.220 141.61.54.216 141.61.54.212 141.61.54.208)
 repo=${REPO_DIR:-/mnt/share/t00953803/DeepGEMM-Ascend}
 logs=${LOG_DIR:-$repo/ep64_logs}
 container=${CONTAINER_NAME:-deepep_test}
+worker_runtime=${WORKER_RUNTIME:-container}
 cann=${CANN_ENV:-/usr/local/Ascend/cann-9.3.0.P257/set_env.sh}
 python=${PY_BIN:-/usr/local/python3.12.13/bin/python}
 base_port=${BASE_PORT:-29600}
@@ -45,7 +52,7 @@ load_env() {
     cd "$repo"
 }
 
-run_container() {
+run_on_node() {
     local node=$1 inner remote
     shift
     printf -v inner '%q ' env "REPO_DIR=$repo" "LOG_DIR=$logs" "CANN_ENV=$cann" "PY_BIN=$python" \
@@ -54,7 +61,11 @@ run_container() {
         "DG_LL_COMBINE_OPTIMIZED_SEND=$optimized_send" \
         "DG_LL_COMBINE_STAGED_QUANT=$staged" "CHECK_STAGED_QUANT=$check_staged" "MXFP8_ONLY=$mxfp8_only" \
         bash "$repo/scripts/run_ep64_fp8_combine.sh" "$@"
-    printf -v remote 'docker exec %q bash -lc %q' "$container" "$inner"
+    if [[ $worker_runtime == host ]]; then
+        printf -v remote 'bash -lc %q' "$inner"
+    else
+        printf -v remote 'docker exec %q bash -lc %q' "$container" "$inner"
+    fi
     ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=no "${nodes[node]}" "$remote"
 }
 
@@ -249,6 +260,28 @@ for bs in batches:
 PY
 }
 
+compare_quant() {
+    local run_dir launcher="$repo/scripts/run_ep64_fp8_combine.sh"
+    if (( base_port >= 65535 )); then
+        echo 'The grouped and staged runs require two consecutive ports' >&2
+        return 2
+    fi
+    mkdir -p "$logs"
+    run_dir="$(cd "$logs" && pwd)/quant_$(date +%Y%m%d_%H%M%S_%N)"
+    mkdir "$run_dir"
+    echo "EP64 quant comparison: $run_dir (workers=$worker_runtime, BS=$BS_LIST, timer=$timer)"
+    LOG_DIR="$run_dir/grouped" BASE_PORT="$base_port" SKIP_BUILD="$skip_build" \
+        CHECK_STAGED_QUANT=1 DG_LL_COMBINE_STAGED_QUANT=0 bash "$launcher"
+    sleep 5
+    LOG_DIR="$run_dir/staged" BASE_PORT="$((base_port + 1))" SKIP_BUILD=1 \
+        CHECK_STAGED_QUANT=0 DG_LL_COMBINE_STAGED_QUANT=1 bash "$launcher"
+    run_on_node 0 --quant-report "$run_dir" > "$run_dir/quant-ep64.txt.tmp"
+    mv "$run_dir/quant-ep64.txt.tmp" "$run_dir/quant-ep64.txt"
+    cat "$run_dir/quant-ep64.txt"
+    echo "Report: $run_dir/quant-ep64.txt"
+}
+
+[[ $worker_runtime == container || $worker_runtime == host ]] || { echo 'WORKER_RUNTIME must be container or host' >&2; exit 2; }
 [[ $skip_build =~ ^[01]$ && $send_ab =~ ^[01]$ && $timer =~ ^[01]$ && $sync =~ ^[01]$ && $optimized_send =~ ^[01]$ ]] || {
     echo 'SKIP_BUILD, SEND_AB, ENABLE_TIMER, PROFILE_SYNC and DG_LL_COMBINE_OPTIMIZED_SEND must be 0 or 1' >&2; exit 2;
 }
@@ -264,23 +297,25 @@ fi
     echo "BASE_PORT must leave $num_variants consecutive port(s) available" >&2; exit 2;
 }
 case ${1:-} in
+    --quant-ab) compare_quant; exit ;;
+    --quant-report) "$python" "$repo/scripts/report_fused_quant.py" "$2/grouped" "$2/staged"; exit ;;
     --build) prepare_extension; exit ;;
     --worker) worker "$2" "$3"; exit ;;
     --summary) summarize "$2"; exit ;;
     '') ;;
-    *) echo "Usage: bash $0" >&2; exit 2 ;;
+    *) echo "Usage: bash $0 [--quant-ab]" >&2; exit 2 ;;
 esac
 ts=$(date +%Y%m%d_%H%M%S_%N)
 mkdir -p "$logs"
 mkdir "$logs/$ts"
 echo "EP64 logs: $logs/$ts (DG_LL_COMBINE_OPTIMIZED_SEND=$optimized_send)"
-run_container 0 --build 2>&1 | tee "$logs/$ts/build_node0_$ts.log"
+run_on_node 0 --build 2>&1 | tee "$logs/$ts/build_node0_$ts.log"
 pids=()
 for node in "${!nodes[@]}"; do
     if [[ $node == 0 ]]; then
-        run_container "$node" --worker "$node" "$ts" &
+        run_on_node "$node" --worker "$node" "$ts" &
     else
-        run_container "$node" --worker "$node" "$ts" > "$logs/$ts/worker_node${node}_$ts.log" 2>&1 &
+        run_on_node "$node" --worker "$node" "$ts" > "$logs/$ts/worker_node${node}_$ts.log" 2>&1 &
     fi
     pids+=("$!")
 done
@@ -292,4 +327,4 @@ for node in "${!pids[@]}"; do
     fi
 done
 (( failed == 0 )) || exit 1
-run_container 0 --summary "$ts" | tee "$logs/$ts/summary_node0_$ts.log"
+run_on_node 0 --summary "$ts" | tee "$logs/$ts/summary_node0_$ts.log"

@@ -7,20 +7,14 @@
 在 node0 宿主机的共享 checkout 切到本分支后执行。首轮编译原生扩展，并在计时前用相同输入分别执行两版，逐字节检查所有有效接收行的 data、scale 和最终输出。两轮测量均只跑 MXFP8，使用不同通信端口。设备 JIT 仍会为首次用到的特化生成缓存。
 
 ```bash
-export REPO_DIR="$PWD" MXFP8_ONLY=1 BS_LIST="256 1024" ENABLE_TIMER=0 SEND_AB=0
-run_dir="$REPO_DIR/ep64_logs/quant_$(date +%Y%m%d_%H%M%S)"
-LOG_DIR="$run_dir/grouped" CHECK_STAGED_QUANT=1 DG_LL_COMBINE_STAGED_QUANT=0 SKIP_BUILD=0 BASE_PORT=29600 bash scripts/run_ep64_fp8_combine.sh
-sleep 5
-LOG_DIR="$run_dir/staged" CHECK_STAGED_QUANT=0 DG_LL_COMBINE_STAGED_QUANT=1 SKIP_BUILD=1 BASE_PORT=29601 bash scripts/run_ep64_fp8_combine.sh
+bash scripts/run_ep64_fp8_combine.sh --quant-ab
 ```
 
-两次启动都会打印本次 `EP64 logs` 路径。以下命令按 iteration 对齐各 rank，取当轮最慢 rank 的 kernel duration，再跨轮取 P50/P95。若两次均设 `ENABLE_TIMER=1`，同一命令还会读取独立采集的 timer CSV，比较每核每个 ready block 的量化及发包跨度，以及各活跃核的 block 跨度之和。后者剔除 block 之间的空档，包含 block 内穿插的工作与最后一次 MTE3 完成等待。
+默认按既有集群拓扑从 node0 通过 SSH 在八个 `deepep_test` 容器中运行。若 CANN 和 Python 装在物理机上，在命令前加 `WORKER_RUNTIME=host` 即可直接使用八台宿主机，路径有差异时设置 `CANN_ENV` 与 `PY_BIN`。默认 BS256、BS1024，关闭 timer。已有本分支的原生扩展时可设 `SKIP_BUILD=1`。
+
+脚本在末尾打印 `ep64_logs/quant_<时间戳>/quant-ep64.txt` 的绝对路径。报告按 iteration 对齐各 rank，取当轮最慢 rank 的 kernel duration，再跨轮取 P50/P95。设 `ENABLE_TIMER=1` 还会读取独立采集的 timer CSV，比较每核每个 ready block 的量化及发包跨度，以及各活跃核的 block 跨度之和。后者剔除 block 之间的空档，包含 block 内穿插的工作与最后一次 MTE3 完成等待。
 
 `tail-block/paired` 只取两份 trace 中均在本核最后一次 dispatch、SwiGLU issue 区间结束后开始的相同 rank、core、pool block，适合观察尾段。
-
-```bash
-python3 scripts/report_fused_quant.py "$run_dir/grouped" "$run_dir/staged" | tee "$run_dir/quant-ep64.txt"
-```
 
 ### 单卡复现
 
