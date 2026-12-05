@@ -190,7 +190,9 @@ export DG_MEGA_MOE_LL_COMBINE=mxfp8
 export DG_LL_FP8_COMBINE=1
 ```
 
-优化路径在 EP64、实际和注册容量均为 256、H5120/I2304、384 个专家、Top-6、一个共享专家、BF16 输出且关闭 RMSNorm 时，默认启用分组量化和交错行发送。`DG_LL_COMBINE_OPTIMIZED_SEND=0` 可关闭这项特化。
+MXFP8 sender 在 hidden 为 128 的倍数时默认并行处理四个 MX32 组。H=5120 的优化 MXFP8 路径可在上述两项设置之外加上 `export DG_LL_COMBINE_STAGED_QUANT=1`，用已有的 256 B 暂存区分两段计算每行 scale，再广播倒数并以 BF16 缩放和裁剪。设为 `0` 可对照原分组量化，BS256 和 BS1024 均可测试。
+
+交错行发送只在优化 MXFP8 的 EP64、实际和注册容量均为 256、H=5120、384 个专家、Top-6、一个共享专家、BF16 输出且关闭 RMSNorm 时生效。`DG_LL_COMBINE_OPTIMIZED_SEND=0` 关闭交错发送并默认关闭分组量化，`DG_LL_COMBINE_GROUPED_QUANT` 可独立覆盖分组设置。分段量化要求分组量化开启。
 
 在希望归档结果的目录运行，脚本路径替换为实际 checkout 的绝对路径：
 
