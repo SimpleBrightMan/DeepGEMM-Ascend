@@ -93,8 +93,6 @@ constexpr PipeEvent<PIPE_MTE2, PIPE_V> kMxPushInputReady{4};
 constexpr PipeEvent<PIPE_V, PIPE_MTE2> kMxPushInputFree{1};
 constexpr PipeEvent<PIPE_V, PIPE_MTE3> kMxPushReady{4};
 constexpr PipeEvent<PIPE_MTE3, PIPE_V> kMxPushEmpty{0};
-// Pull uses credits 0–2. Drain these credits before reusing 5–7 for reduce.
-constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kInplaceMxPushEmpty{4};
 constexpr PipeEvent<PIPE_V, PIPE_S> kCombineVectorDone{1};
 constexpr uint32_t kCombineScaleScratchAddr = UBSizeBytes - kDataBlockBytes - layout::kCombineScaleScratchBytes;
 
@@ -898,22 +896,21 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr bool kInplacePush = kWireFormat == CombineWireFormat::MxFp8Optimized and
         layout::supports_inplace_combine(kConfig.hidden);
     constexpr uint32_t kMxBytes = layout::combine_mxfp8_row_bytes(kConfig.hidden);
-    constexpr uint32_t kPushScratch = kInplacePush ? layout::kCombineScaleScratchBytes : (kMxFp8 ? kMxBytes : 0);
+    constexpr uint32_t kPushScratch = (kMxFp8 and not kInplacePush) ? kMxBytes : 0;
     constexpr uint32_t kPushBF16Elements = kConfig.hidden + kPushScratch / sizeof(bfloat16_t);
     constexpr ub_ptr<bfloat16_t> ub_push_token(1, kPushBF16Elements, ub_progress_delta.offset(1));
     constexpr ub_ptr<uint64_t> ub_ready_sentinel(1, kDataBlockBytes / sizeof(uint64_t), UBSizeBytes - (kLowLatency ? kDataBlockBytes : 0));
-    static_assert(kLowLatency ? ub_push_token.offset(1) <= ub_ready_sentinel.addr :
-        ub_push_token.offset(kNumPushStagesWithEarlyReduce) <= ub_ready_sentinel.addr, "AIV1 push UB overflow");
+    constexpr uint32_t kPushEndAddr = kInplacePush ? kCombineScaleScratchAddr : ub_ready_sentinel.addr;
+    static_assert(kLowLatency ? ub_push_token.offset(1) <= kPushEndAddr :
+        ub_push_token.offset(kNumPushStagesWithEarlyReduce) <= kPushEndAddr, "AIV1 push UB overflow");
     constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type>(ub_push_token.offset(kNumPushStagesWithEarlyReduce));
     if constexpr (not kLowLatency and kRMSNorm)
         static_assert(ub_reduce_inputs.addr + kConfig.hidden * (2 * sizeof(rmsnorm_type)) + sizeof(vector_float) <= UBSizeBytes);
-    constexpr uint32_t num_push_stages_in_ub = (ub_ready_sentinel.addr - ub_push_token.addr) / ub_push_token.size_per_stage();
-    constexpr uint32_t kStageLimit = kMxFp8 ? kNumMxPushStages : kNumPushStages;
+    constexpr uint32_t num_push_stages_in_ub = (kPushEndAddr - ub_push_token.addr) / ub_push_token.size_per_stage();
+    constexpr uint32_t kStageLimit = (kMxFp8 and not kInplacePush) ? kNumMxPushStages : kNumPushStages;
     constexpr uint32_t num_push_stages = kLowLatency ?
         (num_push_stages_in_ub < kStageLimit ? num_push_stages_in_ub : kStageLimit) : kNumPushStagesWithEarlyReduce;
-    if constexpr (kInplacePush) {
-        notify<PIPE_MTE3, PIPE_MTE2, num_push_stages>(kInplaceMxPushEmpty);
-    } else if constexpr (kMxFp8) {
+    if constexpr (kMxFp8 and not kInplacePush) {
         notify<PIPE_MTE3, PIPE_V, num_push_stages>(kMxPushEmpty);
         notify<PIPE_V, PIPE_MTE2, num_push_stages>(kMxPushInputFree);
     }
@@ -1243,10 +1240,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const uint32_t combine_m_idx = combine_metadata & 0x00ffffffu;
             const auto src = src_block + m_idx_in_block * kConfig.hidden;
 
-            // Reuse the BF16 half of the stage after its vector reader retires.
-            if constexpr (kInplacePush)
-                wait<PIPE_MTE3, PIPE_MTE2>(kInplaceMxPushEmpty, stage_idx);
-            else if constexpr (kMxFp8)
+            // The split-buffer path has a separate credit for its BF16 input.
+            if constexpr (kMxFp8 and not kInplacePush)
                 wait<PIPE_V, PIPE_MTE2>(kMxPushInputFree, stage_idx);
             asc_lock(PIPE_MTE2, stage_idx);
             uint32_t load_trace = 0;
@@ -1263,11 +1258,37 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 kWorkspace.combine_input.get_ptr(buffer, static_cast<uint64_t>(combine_m_idx) * kConfig.hidden),
                 dst_rank_idx, ub_offsets.ptr());
 
-            if constexpr (kMxFp8) {
+            if constexpr (kInplacePush) {
+                constexpr ub_ptr<uint8_t> ub_push_scale_scratch(1, layout::kCombineScaleScratchBytes, kCombineScaleScratchAddr);
+                const auto packed = ub_push_token[stage_idx].template ptr<uint8_t>();
+                asc_lock(PIPE_V, stage_idx);
+                uint32_t vector_trace = 0;
+                if (timer.vector_completion()) {
+                    const uint32_t ready_trace = timer.begin(AIV_COMBINE_QUANT_READY_WAIT);
+                    wait_combine_vector();
+                    timer.finish(AIV_COMBINE_QUANT_READY_WAIT, ready_trace);
+                    vector_trace = timer.begin(AIV_COMBINE_QUANT_VECTOR);
+                }
+                const auto quant_trace = timer.begin(AIV_COMBINE_QUANT_ISSUE);
+                vf_quantize_combine_row<kConfig.hidden, true>(
+                    ub_push_token[stage_idx].ptr(), packed, ub_push_scale_scratch.ptr());
+                timer.finish(AIV_COMBINE_QUANT_ISSUE, quant_trace);
+                if (timer.vector_completion()) {
+                    wait_combine_vector();
+                    timer.finish(AIV_COMBINE_QUANT_VECTOR, vector_trace);
+                }
+                asc_unlock(PIPE_V, stage_idx);
+
+                asc_lock(PIPE_MTE3, stage_idx);
+                const auto push_trace = timer.begin(AIV_COMBINE_PUSH_ISSUE);
+                copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(dst), packed, 1, kMxBytes,
+                              kMxBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                timer.finish(AIV_COMBINE_PUSH_ISSUE, push_trace);
+                asc_unlock(PIPE_MTE3, stage_idx);
+            } else if constexpr (kMxFp8) {
                 const auto packed = ub_push_token[stage_idx].template ptr<uint8_t>() +
-                    (kInplacePush ? 0 : kConfig.hidden * sizeof(bfloat16_t));
-                if constexpr (not kInplacePush)
-                    wait<PIPE_MTE3, PIPE_V>(kMxPushEmpty, stage_idx);
+                    kConfig.hidden * sizeof(bfloat16_t);
+                wait<PIPE_MTE3, PIPE_V>(kMxPushEmpty, stage_idx);
                 notify<PIPE_MTE2, PIPE_V>(kMxPushInputReady);
                 wait<PIPE_MTE2, PIPE_V>(kMxPushInputReady);
                 uint32_t vector_trace = 0;
@@ -1278,24 +1299,20 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     vector_trace = timer.begin(AIV_COMBINE_QUANT_VECTOR);
                 }
                 const auto quant_trace = timer.begin(AIV_COMBINE_QUANT_ISSUE);
-                vf_quantize_combine_row<kConfig.hidden, kInplacePush>(ub_push_token[stage_idx].ptr(), packed);
+                vf_quantize_combine_row<kConfig.hidden, false>(ub_push_token[stage_idx].ptr(), packed);
                 timer.finish(AIV_COMBINE_QUANT_ISSUE, quant_trace);
                 if (timer.vector_completion()) {
                     wait_combine_vector();
                     timer.finish(AIV_COMBINE_QUANT_VECTOR, vector_trace);
                 }
-                if constexpr (not kInplacePush)
-                    notify<PIPE_V, PIPE_MTE2>(kMxPushInputFree, stage_idx);
+                notify<PIPE_V, PIPE_MTE2>(kMxPushInputFree, stage_idx);
                 notify<PIPE_V, PIPE_MTE3>(kMxPushReady);
                 wait<PIPE_V, PIPE_MTE3>(kMxPushReady);
                 const auto push_trace = timer.begin(AIV_COMBINE_PUSH_ISSUE);
                 copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(dst), packed, 1, kMxBytes,
                               kMxBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
                 timer.finish(AIV_COMBINE_PUSH_ISSUE, push_trace);
-                if constexpr (kInplacePush)
-                    notify<PIPE_MTE3, PIPE_MTE2>(kInplaceMxPushEmpty, stage_idx);
-                else
-                    notify<PIPE_MTE3, PIPE_V>(kMxPushEmpty, stage_idx);
+                notify<PIPE_MTE3, PIPE_V>(kMxPushEmpty, stage_idx);
             } else {
                 // HalfBFloat16 is a traffic-only benchmark. The original receiver still reads a full row.
                 constexpr uint32_t kElements = kConfig.hidden / (kWireFormat == CombineWireFormat::HalfBFloat16 ? 2 : 1);
@@ -1369,9 +1386,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         return false;
     }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
     if constexpr (kLowLatency) {
-        if constexpr (kInplacePush) {
-            wait<PIPE_MTE3, PIPE_MTE2, num_push_stages>(kInplaceMxPushEmpty);
-        } else if constexpr (kMxFp8) {
+        if constexpr (kMxFp8 and not kInplacePush) {
             wait<PIPE_MTE3, PIPE_V, num_push_stages>(kMxPushEmpty);
             wait<PIPE_V, PIPE_MTE2, num_push_stages>(kMxPushInputFree);
         }
