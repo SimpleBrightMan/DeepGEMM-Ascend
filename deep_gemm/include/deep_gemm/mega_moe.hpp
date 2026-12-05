@@ -6,6 +6,7 @@
 #include <deep_gemm/mega_moe_timer_device.hpp>
 #include <deep_gemm/scheduler/mega_moe.hpp>
 #include <deep_gemm/simd/mega_moe.hpp>
+#include <deep_gemm/simd/mxfp8_row_staged.hpp>
 
 #include <c_api/asc_simd.h>
 #include <c_api/cache_ctrl/cache_ctrl.h>
@@ -882,7 +883,7 @@ __simd_vf__ inline void vf_init_combine_replay_row(__ubuf__ uint32_t* row) {
 // AIV1: epilogue, dispatch, and combine
 template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, CombineWireFormat kWireFormat,
           typename rmsnorm_type, bool kTimer, uint32_t kSendOffset, bool kSendReplay,
-          bool kInterleaveRows, bool kGroupedQuant = kInterleaveRows>
+          bool kInterleaveRows, bool kGroupedQuant = kInterleaveRows, bool kStagedQuant = false>
 __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                           uint32_t num_tokens, uint32_t rank_idx,
                                           CombineReduceState<kWorkspace>& reduce,
@@ -927,6 +928,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         layout::supports_inplace_combine(kConfig.hidden);
     static_assert(kSendOffset == 0 or (kLowLatency and kSendOffset < kNumAICores));
     static_assert(not kSendReplay or (kLowLatency and (kWireFormat == CombineWireFormat::BFloat16 or kInplacePush)));
+    static_assert(not kStagedQuant or (kInplacePush and kGroupedQuant and not kSendReplay and
+                  kConfig.hidden == 5120 and layout::kCombineScaleScratchBytes == 256));
     static_assert(not kInterleaveRows or (kLowLatency and kInplacePush and not kSendReplay and
                   kSendOffset == 0 and kNumAICores == 32));
     constexpr uint32_t kMxBytes = layout::combine_mxfp8_row_bytes(kConfig.hidden);
@@ -1322,8 +1325,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 if constexpr (not kSendReplay) {
                     constexpr ub_ptr<uint8_t> ub_push_scale_scratch(1, layout::kCombineScaleScratchBytes, kCombineScaleScratchAddr);
                     asc_lock(PIPE_V, stage_idx);
-                    vf_quantize_combine_row<kConfig.hidden, true, kGroupedQuant>(
-                        ub_push_token[stage_idx].ptr(), packed, ub_push_scale_scratch.ptr());
+                    if constexpr (kStagedQuant)
+                        vf_quantize_staged<true, true>(ub_push_token[stage_idx].ptr(), packed, ub_push_scale_scratch.ptr());
+                    else
+                        vf_quantize_combine_row<kConfig.hidden, true, kGroupedQuant>(
+                            ub_push_token[stage_idx].ptr(), packed, ub_push_scale_scratch.ptr());
                     asc_unlock(PIPE_V, stage_idx);
                 }
 
@@ -1451,7 +1457,7 @@ template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
           uint32_t kNumMaxTokensPerRank, uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t, bool kRMSNorm = false,
           CombineWireFormat kWireFormat = CombineWireFormat::BFloat16, bool kTimer = false, uint32_t kSendOffset = 0,
-          bool kSendReplay = false, bool kInterleaveRows = false, bool kGroupedQuant = kInterleaveRows>
+          bool kSendReplay = false, bool kInterleaveRows = false, bool kGroupedQuant = kInterleaveRows, bool kStagedQuant = false>
 __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp,
                                             layout::SymBuffer sym_buffer,
@@ -1547,7 +1553,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     } else {
         // AIV1: epilogue, communication, and early reduction
         aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kWireFormat, rmsnorm_type, kTimer,
-                           kSendOffset, kSendReplay, kInterleaveRows, kGroupedQuant>(
+                           kSendOffset, kSendReplay, kInterleaveRows, kGroupedQuant, kStagedQuant>(
             buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps, timer, replay_routes);
     }
     // Handoff read retirement without waiting for the final output stores.

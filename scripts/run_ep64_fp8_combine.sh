@@ -6,7 +6,7 @@ set -eo pipefail
 
 nodes=(141.61.54.180 141.61.54.176 141.61.54.172 141.61.54.168
        141.61.54.220 141.61.54.216 141.61.54.212 141.61.54.208)
-repo=${REPO_DIR:-/mnt/share/d00997278/DeepGEMM-Ascend}
+repo=${REPO_DIR:-/mnt/share/t00953803/DeepGEMM-Ascend}
 logs=${LOG_DIR:-$repo/ep64_logs}
 container=${CONTAINER_NAME:-deepep_test}
 cann=${CANN_ENV:-/usr/local/Ascend/cann-9.3.0.P257/set_env.sh}
@@ -14,6 +14,9 @@ python=${PY_BIN:-/usr/local/python3.12.13/bin/python}
 base_port=${BASE_PORT:-29600}
 send_ab=${SEND_AB:-0}
 optimized_send=${DG_LL_COMBINE_OPTIMIZED_SEND:-1}
+staged=${DG_LL_COMBINE_STAGED_QUANT:-0}
+check_staged=${CHECK_STAGED_QUANT:-0}
+mxfp8_only=${MXFP8_ONLY:-1}
 timer=${ENABLE_TIMER:-$send_ab}
 skip_build=${SKIP_BUILD:-0}  # Set to 1 to reuse the shared checkout's native _C extension.
 sync=${PROFILE_SYNC:-${DG_LL_COMBINE_PROFILE_SYNC:-0}}
@@ -25,6 +28,7 @@ if [[ $send_ab == 1 ]]; then
     read -ra batches <<< "${BS_LIST:-256}"
 else
     num_variants=2
+    if [[ $mxfp8_only == 1 ]]; then num_variants=1; fi
     read -ra batches <<< "${BS_LIST:-64 256 1024}"
     if [[ $optimized_send == 1 && " ${batches[*]} " == *" 256 "* ]]; then check_sender=1; fi
 fi
@@ -48,6 +52,7 @@ run_container() {
         "BASE_PORT=$base_port" "BS_LIST=${batches[*]}" "ROUTING=$routing" \
         "ENABLE_TIMER=$timer" "PROFILE_SYNC=$sync" "SKIP_BUILD=$skip_build" "SEND_AB=$send_ab" \
         "DG_LL_COMBINE_OPTIMIZED_SEND=$optimized_send" \
+        "DG_LL_COMBINE_STAGED_QUANT=$staged" "CHECK_STAGED_QUANT=$check_staged" "MXFP8_ONLY=$mxfp8_only" \
         bash "$repo/scripts/run_ep64_fp8_combine.sh" "$@"
     printf -v remote 'docker exec %q bash -lc %q' "$container" "$inner"
     ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=no "${nodes[node]}" "$remote"
@@ -66,7 +71,7 @@ build_extension() {
     fi
     local -a build_args=(build_ext --inplace)
     # Host-header edits can be missed by non-Ninja builds.
-    if [[ $send_ab == 1 ]]; then
+    if [[ $send_ab == 1 || $staged == 1 || $check_staged == 1 ]]; then
         build_args+=(--force)
     elif [[ $check_sender == 1 ]]; then
         local extension=deep_gemm/_C$("$python" -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')
@@ -93,6 +98,11 @@ prepare_extension() {
         return 1
     }
     echo "$extension"
+    if [[ $staged == 1 || $check_staged == 1 ]]; then
+        "$python" -c 'from deep_gemm._C import _get_mxfp8_wire_rows' || {
+            echo "Staged quant requires this branch's _C. Use SKIP_BUILD=0." >&2; return 1
+        }
+    fi
     if [[ $check_sender == 1 ]] && ! LC_ALL=C grep -aFq DG_LL_COMBINE_OPTIMIZED_SEND "$extension"; then
         echo "The native extension lacks the BS256 sender selector. Rebuild with SKIP_BUILD=0." >&2
         return 1
@@ -115,6 +125,11 @@ run_case() {
     export DG_LL_FP8_COMBINE=0 DG_LL_COMBINE_SEND_REPLAY=0 DG_LL_COMBINE_SEND_OFFSET="$offset"
     export DG_LL_COMBINE_OPTIMIZED_SEND="$optimized_send"
     if [[ $mode == mxfp8 ]]; then export DG_LL_FP8_COMBINE=1; fi
+    export DG_LL_COMBINE_STAGED_QUANT="$staged"
+    if [[ $mode == mxfp8 && $optimized_send == 1 && $send_ab == 0 ]]; then
+        export DG_LL_COMBINE_GROUPED_QUANT=1
+    fi
+    if [[ $mode == mxfp8 && $check_staged == 1 ]]; then options+=(--check-staged-quant); fi
     if [[ $send_ab == 1 ]]; then
         local root="$dir/send_ab" variant="${mode}_${kind}_offset${offset}"
         local out="$root/$variant/node$node"
@@ -163,6 +178,10 @@ worker() {
 
     mkdir -p "$logs/$ts"
     if [[ $send_ab == 0 ]]; then
+        if [[ $mxfp8_only == 1 ]]; then
+            run_case "$node" "$ts" mxfp8 real 0 "$base_port"
+            return
+        fi
         run_case "$node" "$ts" bf16 real 0 "$base_port"
         sleep 5
         run_case "$node" "$ts" mxfp8 real 0 "$((base_port + 1))"
@@ -185,17 +204,17 @@ summarize() {
         "$python" "$repo/scripts/report_ep64_send_ab.py" "$logs/$ts/send_ab"
         return
     fi
-    echo "BS256 real MXFP8 DG_LL_COMBINE_OPTIMIZED_SEND=$optimized_send"
-    "$python" - "$logs/$ts" "$ts" "${batches[@]}" <<'PY'
+    echo "MXFP8 DG_LL_COMBINE_OPTIMIZED_SEND=$optimized_send DG_LL_COMBINE_STAGED_QUANT=$staged"
+    "$python" - "$logs/$ts" "$ts" "$mxfp8_only" "${batches[@]}" <<'PY'
 from pathlib import Path
 import math
 import re
 import sys
 
-directory, ts, *batch_args = sys.argv[1:]
+directory, ts, mxfp8_only, *batch_args = sys.argv[1:]
 batches = [int(x) for x in batch_args]
 results = {}
-for mode in ('bf16', 'mxfp8'):
+for mode in (('mxfp8',) if mxfp8_only == '1' else ('bf16', 'mxfp8')):
     path = Path(directory) / f'{mode}_node0_{ts}.log'
     rows, batch = {}, None
     with path.open() as stream:
@@ -216,6 +235,12 @@ for mode in ('bf16', 'mxfp8'):
         raise ValueError(f'{path}: expected batches {batches}, found {sorted(rows)}')
     results[mode] = rows
 
+if mxfp8_only == '1':
+    print('BS    MXFP8 mean/us   range/us')
+    for bs in batches:
+        m, mr = results['mxfp8'][bs]
+        print(f'{bs:4d} {m:13.3f} {mr:10.3f}')
+    sys.exit(0)
 print('BS    BF16 mean/us   range/us    MXFP8 mean/us   range/us    mean speedup')
 for bs in batches:
     b, br = results['bf16'][bs]
@@ -231,8 +256,12 @@ if [[ $send_ab == 1 && ( ${batches[*]} != 256 || $routing != balanced || $timer 
     echo 'SEND_AB=1 requires BS_LIST=256, ROUTING=balanced and ENABLE_TIMER=1 (defaults in SEND_AB mode)' >&2
     exit 2
 fi
+[[ $staged =~ ^[01]$ && $check_staged =~ ^[01]$ && $mxfp8_only =~ ^[01]$ ]] || { echo 'Invalid staged-quant option' >&2; exit 2; }
+if [[ $staged == 1 || $check_staged == 1 ]]; then
+    [[ $send_ab == 0 && $optimized_send == 1 ]] || { echo 'Use the real grouped sender for staged quant' >&2; exit 2; }
+fi
 [[ $base_port =~ ^[1-9][0-9]{0,4}$ && $((base_port + num_variants - 1)) -le 65535 ]] || {
-    echo 'BASE_PORT must leave two consecutive ports available, or eight for SEND_AB=1' >&2; exit 2;
+    echo "BASE_PORT must leave $num_variants consecutive port(s) available" >&2; exit 2;
 }
 case ${1:-} in
     --build) prepare_extension; exit ;;

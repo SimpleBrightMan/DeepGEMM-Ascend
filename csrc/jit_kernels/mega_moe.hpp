@@ -89,8 +89,10 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
                        "Send replay requires BF16 or optimized MXFP8 combine");
         DJ_HOST_ASSERT(args.replay_routes != nullptr or runtime->get_dry_run(), "Send replay requires captured destination rows");
     }
+    const bool staged_quant = grouped_quant and config.hidden == 5120 and wire_format == "MxFp8Optimized" and
+                              read_switch("DG_LL_COMBINE_STAGED_QUANT", "1");
     const auto sender_template_args = (interleave_rows or grouped_quant or send_replay or send_offset != 0)
-        ? std::format(", {}, {}, {}, {}", send_offset, send_replay, interleave_rows, grouped_quant) : "";
+        ? std::format(", {}, {}, {}, {}, {}", send_offset, send_replay, interleave_rows, grouped_quant, staged_quant) : "";
     const auto code = std::format(R"(
 #include <deep_gemm/mega_moe.hpp>
 

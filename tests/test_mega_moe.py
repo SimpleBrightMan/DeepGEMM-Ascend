@@ -302,11 +302,43 @@ def sync_before_forward(group):
         dist.all_reduce(torch.ones(1, device='npu', dtype=torch.float32), group=group)
 
 
+def check_staged_quant(case, *, compile_only=False):
+    buf = case.buffer
+    if not compile_only:
+        rows = deep_gemm._C._get_mxfp8_wire_rows(buf.handle, buf.num_experts, buf.num_max_tokens_per_rank, buf.num_topk,
+                                                buf.hidden, buf.intermediate_hidden, buf.num_shared_experts)
+        valid = case.topk_idx.cpu() >= 0
+    outputs = []
+    for flag in ('0', '1'):
+        with patch.dict(os.environ, DG_LL_COMBINE_STAGED_QUANT=flag, DG_LL_COMBINE_GROUPED_QUANT='1'):
+            if compile_only:
+                case.run_fused(low_latency=True)
+                continue
+            rows.fill_(0x55 if flag == '0' else 0xaa)
+            torch.npu.synchronize()
+            dist.barrier(buf.group)
+            y = torch.full_like(case.y, float('nan'))
+            case.run_fused(low_latency=True, out=y)
+            received = rows.cpu()[:, :y.size(0), :5280].transpose(0, 1)
+            outputs.append((received[valid], y.cpu()))
+    if compile_only:
+        return
+    (ref, ref_y), (got, got_y) = outputs
+    ok = torch.tensor([torch.equal(ref[:, :5120], got[:, :5120]), torch.equal(ref[:, 5120:], got[:, 5120:]),
+                       torch.equal(ref_y.view(torch.uint8), got_y.view(torch.uint8)) and torch.isfinite(got_y).all().item()],
+                      dtype=torch.int32, device=case.y.device)
+    dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=buf.group)
+    if not ok.all().item():
+        raise RuntimeError(f'Grouped/staged fused mismatch (data, scales, output): {ok.tolist()}')
+    if buf.group.rank() == 0:
+        print(f'BS{case.y.size(0)} grouped/staged: received data, scales and final output match on all ranks', flush=True)
+
+
 def check_optimized_send(case):
     # Use distinct output buffers and identical real input and routing, outside profiled launches.
     group = case.buffer.group
     legacy = torch.full_like(case.y, float('nan'))
-    with patch.dict(os.environ, DG_LL_COMBINE_OPTIMIZED_SEND='0'):
+    with patch.dict(os.environ, DG_LL_COMBINE_OPTIMIZED_SEND='0', DG_LL_COMBINE_GROUPED_QUANT='0'):
         sync_before_forward(group)
         case.run_fused(out=legacy, low_latency=True)
     case.y.zero_()
@@ -428,9 +460,12 @@ def test(local_rank, args):
             try:
                 for config in configs[local_rank::args.num_processes]:
                     prepare(config[3])
-                    case.run_fused(low_latency=args.low_latency)
+                    if args.check_staged_quant:
+                        check_staged_quant(case, compile_only=True)
+                    else:
+                        case.run_fused(low_latency=args.low_latency)
                     if args.check_optimized_send and config[3] == 256:
-                        with patch.dict(os.environ, DG_LL_COMBINE_OPTIMIZED_SEND='0'):
+                        with patch.dict(os.environ, DG_LL_COMBINE_OPTIMIZED_SEND='0', DG_LL_COMBINE_GROUPED_QUANT='0'):
                             case.run_fused(low_latency=True)
                     if timer is not None:
                         # Compile timer-on before any rank enters the collective kernel.
@@ -449,8 +484,12 @@ def test(local_rank, args):
                 config = (f'[{case_idx:>{case_width}}/{len(args.configs)}] H/I={hidden:4}/{intermediate_hidden:4} | E={num_experts:3} | '
                           f'topk={num_topk:2} | shared={shared} | tokens={num_tokens:5} | RMSNorm={args.rms_norm}{routing_tag}')
                 if local_rank == 0:
+                    if args.low_latency is True and os.getenv('DG_MEGA_MOE_LL_COMBINE', 'mxfp8') == 'mxfp8':
+                        config += f' | requested_staged_quant={os.getenv("DG_LL_COMBINE_STAGED_QUANT", "0")}'
                     print(f'{config} | ', end='', flush=True)
                 prepare(num_tokens)
+                if args.check_staged_quant:
+                    check_staged_quant(case)
                 if args.check_optimized_send and num_tokens == 256:
                     check_optimized_send(case)
                 if not args.skip_correctness:
@@ -465,7 +504,7 @@ def test(local_rank, args):
                     dist_print(benchmark(case, args.skip_baseline_timing, low_latency=args.low_latency,
                                          sample_csv=sample_csv), once_in_node=True)
                 else:
-                    dist_print('SKIP' if args.skip_correctness else 'PASS', once_in_node=True)
+                    dist_print('SKIP' if args.skip_correctness and not args.check_staged_quant else 'PASS', once_in_node=True)
                 if timer is not None:
                     run_timed = partial(case.run_fused, low_latency=args.low_latency, timer=timer)
                     sync_before_forward(group)
@@ -529,10 +568,16 @@ if __name__ == '__main__':
                         help='compare real BS256 MXFP8 outputs bit-for-bit with the previous sender before timing')
     parser.add_argument('--send-ab', action='store_true', help='collect the EP64 BS256 sender experiment')
     parser.add_argument('--send-ab-reference-dir', type=Path, help='timer directory from an offset-0 real capture')
+    parser.add_argument('--check-staged-quant', action='store_true', help='compare fused grouped/staged MXFP8 wire rows and output bits')
     args = parser.parse_args()
     if args.output_tag and not all(c.isalnum() or c in '-_' for c in args.output_tag):
         parser.error('--output-tag accepts letters, digits, underscores and hyphens')
     args.low_latency = None if args.low_latency == 'auto' else args.low_latency == '1'
+    if args.check_staged_quant and (args.low_latency is not True or set(args.hidden) != {5120} or args.send_ab or
+                                    os.getenv('DG_MEGA_MOE_LL_COMBINE', 'mxfp8') != 'mxfp8' or
+                                    os.getenv('DG_LL_FP8_COMBINE') != '1' or os.getenv('DG_LL_COMBINE_SEND_REPLAY', '0') != '0'
+                                    or os.getenv('DG_LL_COMBINE_SEND_OFFSET', '0') != '0'):
+        parser.error('--check-staged-quant requires H=5120 and real LL optimized MXFP8')
     if args.rms_norm and args.rms_eps is None:
         parser.error('--rms-eps is required when --rms-norm=1')
 
