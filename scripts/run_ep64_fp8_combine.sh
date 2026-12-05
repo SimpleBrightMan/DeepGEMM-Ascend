@@ -91,27 +91,22 @@ worker() {
         export CPLUS_INCLUDE_PATH="$shim${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
     fi
 
-    local mode tag="node${node}_${ts}" dir="$logs/$ts" opt logfile
-    local -a options
+    local tag="node${node}_${ts}" dir="$logs/$ts"
     mkdir -p "$dir"
-    for mode in bf16 mxfp8; do
-        opt=0
-        if [[ $mode == mxfp8 ]]; then sleep 5; opt=1; fi
-        export MASTER_PORT=$((base_port + opt)) DG_MEGA_MOE_LL_COMBINE="$mode" DG_LL_FP8_COMBINE="$opt"
-        export DG_LL_COMBINE_PROFILE_SYNC="$sync"
-        options=(--num-processes 8 --hidden 5120 --intermediate-hidden 2304 --num-experts 384
-                 --num-topk 6 --num-shared-experts 1 --activation-clamp 10 --low-latency 1 --skip-baseline
-                 --routing "$routing" --num-tokens "${batches[@]}" --output-tag "$tag"
-                 --samples-dir "$dir/${mode}_samples_$tag")
-        if [[ $timer == 1 ]]; then options+=(--timer-dir "$dir/${mode}_timer_$tag"); fi
-        if [[ $mode == mxfp8 && $check_send_order == 1 ]]; then options+=(--check-send-order); fi
-        logfile="$dir/${mode}_$tag.log"
-        if [[ $node == 0 ]]; then
-            "$python" -u tests/test_mega_moe.py "${options[@]}" 2>&1 | tee "$logfile"
-        else
-            "$python" -u tests/test_mega_moe.py "${options[@]}" > "$logfile" 2>&1
-        fi
-    done
+    export MASTER_PORT="$base_port" DG_MEGA_MOE_LL_COMBINE=mxfp8 DG_LL_FP8_COMBINE=1
+    export DG_LL_COMBINE_PROFILE_SYNC="$sync"
+    local -a options=(--num-processes 8 --hidden 5120 --intermediate-hidden 2304 --num-experts 384
+                      --num-topk 6 --num-shared-experts 1 --activation-clamp 10 --low-latency 1 --skip-baseline
+                      --routing "$routing" --num-tokens "${batches[@]}" --output-tag "$tag"
+                      --samples-dir "$dir/mxfp8_samples_$tag")
+    if [[ $timer == 1 ]]; then options+=(--timer-dir "$dir/mxfp8_timer_$tag"); fi
+    if [[ $check_send_order == 1 ]]; then options+=(--check-send-order); fi
+    local logfile="$dir/mxfp8_$tag.log"
+    if [[ $node == 0 ]]; then
+        "$python" -u tests/test_mega_moe.py "${options[@]}" 2>&1 | tee "$logfile"
+    else
+        "$python" -u tests/test_mega_moe.py "${options[@]}" > "$logfile" 2>&1
+    fi
 }
 
 summarize() {
@@ -124,33 +119,29 @@ import sys
 
 directory, ts, *batch_args = sys.argv[1:]
 batches = [int(x) for x in batch_args]
-results = {}
-for mode in ('bf16', 'mxfp8'):
-    path = Path(directory) / f'{mode}_node0_{ts}.log'
-    rows, batch = {}, None
-    with path.open() as stream:
-        for line in stream:
-            case = re.search(r'\btokens=\s*(\d+)', line)
-            if case:
-                batch = int(case[1])
-            stats = re.search(r'\brank mean=([\d.]+) us range=([\d.]+) us', line)
-            if stats:
-                if batch is None or batch in rows:
-                    raise ValueError(f'Unexpected result in {path}: {line.strip()}')
-                mean, spread = map(float, stats.groups())
-                if not (math.isfinite(mean) and mean > 0 and math.isfinite(spread) and spread >= 0):
-                    raise ValueError(f'Invalid durations in {path}')
-                rows[batch] = mean, spread
-                batch = None
-    if set(rows) != set(batches):
-        raise ValueError(f'{path}: expected batches {batches}, found {sorted(rows)}')
-    results[mode] = rows
+path = Path(directory) / f'mxfp8_node0_{ts}.log'
+rows, batch = {}, None
+with path.open() as stream:
+    for line in stream:
+        case = re.search(r'\btokens=\s*(\d+)', line)
+        if case:
+            batch = int(case[1])
+        stats = re.search(r'\brank mean=([\d.]+) us range=([\d.]+) us', line)
+        if stats:
+            if batch is None or batch in rows:
+                raise ValueError(f'Unexpected result in {path}: {line.strip()}')
+            mean, spread = map(float, stats.groups())
+            if not (math.isfinite(mean) and mean > 0 and math.isfinite(spread) and spread >= 0):
+                raise ValueError(f'Invalid durations in {path}')
+            rows[batch] = mean, spread
+            batch = None
+if set(rows) != set(batches):
+    raise ValueError(f'{path}: expected batches {batches}, found {sorted(rows)}')
 
-print('BS    BF16 mean/us   range/us    MXFP8 mean/us   range/us    mean speedup')
+print('BS    MXFP8 mean/us   range/us')
 for bs in batches:
-    b, br = results['bf16'][bs]
-    m, mr = results['mxfp8'][bs]
-    print(f'{bs:4d} {b:14.3f} {br:10.3f} {m:16.3f} {mr:10.3f} {b/m:14.3f}x')
+    m, mr = rows[bs]
+    print(f'{bs:4d} {m:13.3f} {mr:10.3f}')
 PY
 }
 

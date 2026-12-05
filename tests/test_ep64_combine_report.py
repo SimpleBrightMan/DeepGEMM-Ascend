@@ -58,7 +58,9 @@ class ReportTests(unittest.TestCase):
             self.assertIn('v5 row-issue records=0, completed sender core-block records=34', result)
             self.assertIn('block0_send_done: n=1 rank-local us from kernel origin, p50=0.331', result)
             self.assertIn('all_send_done: n=1 rank-local us from kernel origin, p50=0.900', result)
-            self.assertIn('mxfp8 local_rank=0-3: n=1 ranks, sum of sender block windows us/lane, rankMean=0.222', result)
+            self.assertIn(
+                'mxfp8 local_rank=0-3: n=1 ranks, sum of sender block windows us/lane, rankMean=0.222', result
+            )
             self.assertNotIn('local_rank=4-7', result)
 
     def test_overlapping_waits_and_nested_events(self):
@@ -128,6 +130,26 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(seen[0], (recent, {256: 1, 1024: 0}))
             forced, _ = report.choose_runs(root, recent)
             self.assertEqual(forced[256][0], recent)
+
+    def test_new_mxfp8_only_run_wins_and_produces_complete_metrics(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old, new = '20261205_090000', '20261205_100000'
+            for rank in range(64):
+                for mode in report.MODES:
+                    capture(root, old, 1024, mode, rank).write_text('x')
+                write_trace(capture(root, new, 1024, 'mxfp8', rank), rank)
+                p = capture(root, new, 1024, 'mxfp8', rank, 'samples')
+                p.write_text('iteration,duration_us\n' + ''.join(f'{i},{100 + rank}\n' for i in range(1, 31)))
+            chosen, _ = report.choose_runs(root, None)
+            run, directory, folders, traces = chosen[1024]
+            self.assertEqual(run, new)
+            result = '\n'.join(report.analyze(1024, traces, report.inventory(folders, 'samples'), directory, run))
+            self.assertIn('TRACE MXFP8 ranks=64/64', result)
+            self.assertIn('mxfp8 131.500 63.000 163.000', result)
+            self.assertIn('AIV1 MXFP8, us/lane', result)
+            self.assertIn('RANK TABLE: rank; mxfp8:', result)
+            self.assertNotIn('BFmean', result)
 
     def test_single_iteration_range_uses_common_ranks(self):
         with TemporaryDirectory() as tmp:

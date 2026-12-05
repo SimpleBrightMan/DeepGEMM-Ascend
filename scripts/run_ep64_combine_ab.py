@@ -1,4 +1,4 @@
-"""Run matching BF16 and optimized MXFP8 Flash workloads on eight 8-NPU nodes."""
+"""Run optimized MXFP8 Flash on eight 8-NPU nodes."""
 import argparse
 import hashlib
 import json
@@ -75,18 +75,15 @@ def main():
     root = Path.cwd() / ('ep64-combine-' + datetime.now().strftime('%Y%m%d-%H%M%S-%f'))
     root.mkdir()
     runtime = stage_runtime(args, root) if args.runtime else runner.prepare_code(args, root)
-    for index, mode in enumerate(('bf16', 'mxfp8')):
-        # The worker launcher uses the final component for its remote output directory.
-        directory = root / f'{root.name}-{mode}'
-        directory.mkdir()
-        os.environ.update(DG_MEGA_MOE_LL_COMBINE=mode, DG_LL_FP8_COMBINE=str(index), DG_LL_COMBINE_PROFILE_SYNC='0')
-        args.port += index
-        (directory / 'config.json').write_text(json.dumps(
-            {**vars(args), 'runtime': str(runtime), 'combine': mode}, default=str, indent=2))
-        print(f'{mode}: {directory}', flush=True)
-        runner.launch(args, directory, runtime)
-        runner.verify(args, directory)
-    print(f'Verified both sets of 64 ranks in {root}', flush=True)
+    directory = root / f'{root.name}-mxfp8'
+    directory.mkdir()
+    os.environ.update(DG_MEGA_MOE_LL_COMBINE='mxfp8', DG_LL_FP8_COMBINE='1', DG_LL_COMBINE_PROFILE_SYNC='0')
+    (directory / 'config.json').write_text(json.dumps(
+        {**vars(args), 'runtime': str(runtime), 'combine': 'mxfp8'}, default=str, indent=2))
+    print(f'MXFP8: {directory}', flush=True)
+    runner.launch(args, directory, runtime)
+    runner.verify(args, directory)
+    print(f'Verified 64 MXFP8 ranks in {directory}', flush=True)
 
 
 if __name__ == '__main__':

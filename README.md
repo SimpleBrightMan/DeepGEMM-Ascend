@@ -176,7 +176,7 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 
 #### 共享盘和 `deepep_test` 容器的 EP64 对照
 
-在 `141.61.54.180` 宿主机上进入共享 checkout。默认依次测 BF16 和优化 MXFP8，使用 Flash 配置、balanced 路由、BS64、BS256 和 BS1024。
+在 `141.61.54.180` 宿主机上进入共享 checkout。每次只测优化 MXFP8，使用 Flash 配置、balanced 路由、BS64、BS256 和 BS1024。
 
 ```bash
 cd /mnt/share/t00953803/DeepGEMM-Ascend
@@ -190,7 +190,7 @@ SKIP_BUILD=1 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
 本实验分支的 `DG_LL_FIRST_GMM2_LOOKAHEAD` 控制首轮 routed GMM2 之前额外预排的 GMM1 M 块数。默认 `auto` 在 LL 且实际 BS=256 时取 1，其他批量取 2。显式设为 `2` 可测原策略，`1` 可在任意 LL 批量测试提前策略。首轮之后均使用原 lookahead。主机扩展会将选择编码进 JIT 特化；切到此分支首次运行使用 `SKIP_BUILD=0`，之后切换开关可复用同一份 `_C`。节点日志逐 case 打印实际选择。
 
 ```bash
-# 同一打点版本对照；每个命令都测 BF16 和优化 MXFP8，并采集块级流水。
+# 两轮均只测优化 MXFP8，改变首轮 lookahead 并采集块级流水。
 BS_LIST="256 1024" DG_LL_FIRST_GMM2_LOOKAHEAD=2 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
 BS_LIST="256 1024" DG_LL_FIRST_GMM2_LOOKAHEAD=auto SKIP_BUILD=1 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
 ```
@@ -201,7 +201,7 @@ BS_LIST="256 1024" DG_LL_FIRST_GMM2_LOOKAHEAD=auto SKIP_BUILD=1 ENABLE_TIMER=1 b
 
 在同一个已就绪的 M 块内，每个 AIV1 仍负责 `core, core+32, ...`，从自己的行集合中轮转换一个起点。满块的 8 机 × 8 rank 配置使用 `(node_rank + local_rank + pool_m_block) % 8`。尾块按该核的实际行数取模。每次调度仍提交一整行，payload 与路由 metadata 使用同一个物理行号。调度只依赖 rank、块号和行数，适用于 balanced、uniform 和 skew 路由。
 
-`DG_LL_MXFP8_SEND_STAGGER=auto` 默认仅在 LL、EP64、实际 BS1024 的 MXFP8 combine 开启。设为 `0` 使用原顺序，设为 `1` 可在其他多 rank LL MXFP8 用例测试。节点日志对每个 case 打印生效的 `send_order`。以下两轮固定 GMM 调度，比较同格式的 MXFP8；BF16 仍作为共同对照。首次运行在 node0 构建本分支的 `_C`，后续切换复用该扩展。
+`DG_LL_MXFP8_SEND_STAGGER=auto` 默认仅在 LL、EP64、实际 BS1024 的 MXFP8 combine 开启。设为 `0` 使用原顺序，设为 `1` 可在其他多 rank LL MXFP8 用例测试。节点日志对每个 case 打印生效的 `send_order`。以下两轮固定 GMM 调度，分别测 MXFP8 原顺序和错峰顺序。首次运行在 node0 构建本分支的 `_C`，后续切换复用该扩展。
 
 ```bash
 BS_LIST=1024 DG_LL_FIRST_GMM2_LOOKAHEAD=2 DG_LL_MXFP8_SEND_STAGGER=0 SKIP_BUILD=0 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
@@ -232,7 +232,7 @@ python3 deep_gemm/mega/timer.py /path/to/rank0000_timer.csv --out-dir /tmp/group
 python3 scripts/report_ep64_combine.py
 ```
 
-脚本对两个 BS 独立查找最近一次两种格式都包含 64 个 rank 文件的采集。如果只有部分 rank，会列出缺失范围，并在同一次采集的共有 rank 上比较。默认读 `ep64_logs`，也可指定 `--root` 或用 `--run` 固定时间戳。报告优先读完整周期 CSV，只有 JSON 时会注明不可恢复的指标；同一批次的 msprof CSV 用于计算无 kernel 打点的逐轮慢 rank 耗时和极差。
+脚本对两个 BS 独立查找最近一次含 64 个 MXFP8 rank 文件的采集；只有部分 rank 时会列出缺失范围。旧归档中的 BF16/MXFP8 配对结果仍可读取。默认读 `ep64_logs`，也可指定 `--root` 或用 `--run` 固定一轮，以免其他 BS 选到旧时间戳。报告优先读完整周期 CSV，只有 JSON 时会注明不可恢复的指标；同一批次的 msprof CSV 用于计算无 kernel 打点的逐轮慢 rank 耗时和极差。
 
 终端会打印 `ep64_logs/reports/` 下本次 TXT 文件的路径和字节数。按文件编号复制到评论即可，每份最多 60,000 字节，最多三份。
 
