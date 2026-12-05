@@ -245,6 +245,7 @@ static void fp8_fp4_mega_moe(
 
 static void register_apis(py::module_& m) {
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
+    m.def("_mega_moe_ll_first_gmm2_lookahead", &deep_gemm::ll_first_gmm2_lookahead, py::arg("num_tokens"));
     py::class_<SymmBuffer>(m, "SymmBuffer")
         .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),
              py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"))

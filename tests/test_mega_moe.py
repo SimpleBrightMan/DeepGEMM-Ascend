@@ -410,6 +410,8 @@ def test(local_rank, args):
                 config = (f'[{case_idx:>{case_width}}/{len(args.configs)}] H/I={hidden:4}/{intermediate_hidden:4} | E={num_experts:3} | '
                           f'topk={num_topk:2} | shared={shared} | tokens={num_tokens:5} | RMSNorm={args.rms_norm}{routing_tag}')
                 if local_rank == 0:
+                    if args.low_latency is True:
+                        config += f' | first_gmm2_lookahead={deep_gemm._C._mega_moe_ll_first_gmm2_lookahead(num_tokens)}'
                     print(f'{config} | ', end='', flush=True)
                 prepare(num_tokens)
                 if not args.skip_correctness:

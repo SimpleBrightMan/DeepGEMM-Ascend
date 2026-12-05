@@ -27,6 +27,15 @@ struct MegaMoEArgs {
     int64_t* timer;
 };
 
+static uint32_t ll_first_gmm2_lookahead(uint32_t num_tokens) {
+    const char* env = std::getenv("DG_LL_FIRST_GMM2_LOOKAHEAD");
+    const std::string_view policy = env == nullptr ? "auto" : env;
+    if (policy == "auto")
+        return num_tokens == 256 ? 1u : 2u;
+    DJ_HOST_ASSERT(policy == "1" or policy == "2", "DG_LL_FIRST_GMM2_LOOKAHEAD must be auto, 1 or 2");
+    return policy == "1" ? 1u : 2u;
+}
+
 static void launch_mega_moe(const MegaMoEArgs& args) {
     const auto& workspace = args.workspace;
     const auto& config = workspace.config;
@@ -61,7 +70,7 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::mega_moe::layout::CombineWireFormat::{}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::mega_moe::layout::CombineWireFormat::{}, {}, {}>);
 }}
 
 )",
@@ -69,7 +78,8 @@ static void __instantiate() {{
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
-        args.rms_weight != nullptr, combine_format, args.timer != nullptr);
+        args.rms_weight != nullptr, combine_format, args.timer != nullptr,
+        is_low_latency ? ll_first_gmm2_lookahead(args.num_tokens) : 2u);
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_moe", code);
         return;

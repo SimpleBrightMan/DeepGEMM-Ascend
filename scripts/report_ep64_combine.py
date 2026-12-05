@@ -380,6 +380,25 @@ def analyze(bs, traces, samples, directory, run):
             for block, (mask, first, last) in (data[mode][r][0]['blocks'] or {}).items()
         ]
         if block_times:
+            milestones = defaultdict(list)
+            for rank in paired:
+                lanes, origin, full = data[mode][rank]
+                blocks = lanes['blocks']
+                if not full or not blocks or 0 not in blocks:
+                    continue
+                starts = [
+                    lanes[c, 'AIC']['AIC_GMM2_ISSUE'][2] for c in range(32) if 'AIC_GMM2_ISSUE' in lanes[c, 'AIC']
+                ]
+                if starts:
+                    milestones['first_gmm2_issue'].append((min(starts) - origin) / 1000)
+                milestones['block0_ready'].append((blocks[0][1] - origin) / 1000)
+                milestones['block0_send_done'].append((blocks[0][2] - origin) / 1000)
+                milestones['all_send_done'].append((max(b[2] for b in blocks.values()) - origin) / 1000)
+            for label, times in milestones.items():
+                out.append(
+                    f'{mode} {label}: n={len(times)} rank-local us from kernel origin, '
+                    f'p50={percentile(times, 0.5):.3f} p95={percentile(times, 0.95):.3f}'
+                )
             cycles, r, block, first, last, mask = max(block_times)
             us = [t[0] / 1000 for t in block_times]
             origin = data[mode][r][1]
@@ -393,7 +412,7 @@ def analyze(bs, traces, samples, directory, run):
         core_blocks = sum(n for r, n in workloads[mode].items() if sender(mode, r) == BLOCK)
         out.append(
             f'{mode}: optional vector diagnostics on {len(vector_ranks[mode])}/{len(paired)} ranks; '
-            f'v5 row-issue records={rows}, v6 completed core-block records={core_blocks}.'
+            f'v5 row-issue records={rows}, completed sender core-block records={core_blocks}.'
         )
     diff = vector_ranks['bf16'] ^ vector_ranks['mxfp8']
     if diff:

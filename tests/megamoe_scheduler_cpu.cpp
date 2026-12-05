@@ -1,0 +1,70 @@
+#include <cassert>
+#include <set>
+#include <utility>
+#include <vector>
+#include <deep_gemm/scheduler/mega_moe.hpp>
+
+namespace sched = deep_gemm::mega_moe::sched;
+namespace layout = deep_gemm::mega_moe::layout;
+using Phase = sched::BlockPhase;
+using Task = std::pair<Phase, uint32_t>;
+static constexpr struct { layout::Config config; } flash{{64,384,1,1024,6,5120,2304}};
+
+template <bool LL, uint32_t Lookahead>
+std::vector<Task> replay(uint32_t bs, uint32_t blocks, uint32_t core, bool weights_only = false) {
+    sched::LinearTaskState state{};
+    if (weights_only)
+        state.task_base[2] = state.task_base[3] = ~0u;
+    std::vector<Task> result;
+    bool metadata = weights_only;
+    for (;;) {
+        Phase phase;
+        const auto task = sched::take_linear_task<flash,LL,Lookahead>(bs,blocks,state,core,phase,metadata);
+        if (phase == Phase::kDone)
+            return result;
+        if (phase == Phase::kNone) {
+            assert(!metadata);
+            metadata = true;
+            continue;
+        }
+        result.emplace_back(phase,task);
+    }
+}
+
+int main() {
+    for (uint32_t bs : {0u, 64u, 256u, 1024u}) {
+        for (uint32_t blocks : {0u, 1u, 2u, 6u, 24u, 49u}) {
+            std::set<Task> seen;
+            for (uint32_t core = 0; core < deep_gemm::kNumAICores; ++core) {
+                const auto base = replay<true,2>(bs,blocks,core);
+                const auto early = replay<true,1>(bs,blocks,core);
+                assert((replay<false,1>(bs,blocks,core) == replay<false,2>(bs,blocks,core)));
+                std::vector<Task> routed;
+                for (auto task : early) {
+                    assert(seen.insert(task).second);
+                    if (task.first == Phase::kLinear1 || task.first == Phase::kLinear2)
+                        routed.push_back(task);
+                }
+                assert((routed == replay<true,1>(bs,blocks,core,true)));  // AIV0 and AIC agree.
+                for (auto phase : {Phase::kLinear1,Phase::kLinear2,Phase::kSharedLinear1,Phase::kSharedLinear2}) {
+                    std::vector<uint32_t> original, changed;
+                    for (auto [p,i] : base) if (p == phase) original.push_back(i);
+                    for (auto [p,i] : early) if (p == phase) changed.push_back(i);
+                    assert(original == changed);
+                }
+                if (blocks == 6 || blocks == 24) {
+                    auto first_gmm2 = [](const std::vector<Task>& tasks) {
+                        int count = 0;
+                        for (auto [phase,i] : tasks) {
+                            if (phase == Phase::kLinear2) return count;
+                            if (phase == Phase::kLinear1) ++count;
+                        }
+                        return -1;
+                    };
+                    assert(first_gmm2(base) == 3 && first_gmm2(early) == 2);
+                }
+            }
+            assert(seen.size() == (blocks + (bs + 255)/256) * (18 + 20));
+        }
+    }
+}

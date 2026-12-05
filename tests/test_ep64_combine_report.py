@@ -55,7 +55,9 @@ class ReportTests(unittest.TestCase):
             result = '\n'.join(report.analyze(256, files, {}, root, stamp))
             self.assertIn('n=2 mean=0.316', result)
             self.assertIn('max=0.400 us (rank=0 block=2 active_cores=2 ready_us=0.500 done_us=0.900)', result)
-            self.assertIn('v5 row-issue records=0, v6 completed core-block records=34', result)
+            self.assertIn('v5 row-issue records=0, completed sender core-block records=34', result)
+            self.assertIn('block0_send_done: n=1 rank-local us from kernel origin, p50=0.331', result)
+            self.assertIn('all_send_done: n=1 rank-local us from kernel origin, p50=0.900', result)
 
     def test_overlapping_waits_and_nested_events(self):
         with TemporaryDirectory() as d:

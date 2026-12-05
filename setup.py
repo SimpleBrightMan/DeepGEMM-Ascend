@@ -85,6 +85,7 @@ def get_ext_modules():
 
     return [CppExtension(name='deep_gemm._C',
                          sources=sources,
+                         depends=['csrc/apis/mega_moe.hpp', 'csrc/jit_kernels/mega_moe.hpp'],
                          include_dirs=build_include_dirs,
                          libraries=build_libraries,
                          library_dirs=build_library_dirs,

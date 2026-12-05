@@ -187,6 +187,16 @@ ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
 SKIP_BUILD=1 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
 ```
 
+本实验分支的 `DG_LL_FIRST_GMM2_LOOKAHEAD` 控制首轮 routed GMM2 之前额外预排的 GMM1 M 块数。默认 `auto` 在 LL 且实际 BS=256 时取 1，其他批量取 2。显式设为 `2` 可测原策略，`1` 可在任意 LL 批量测试提前策略。首轮之后均使用原 lookahead。主机扩展会将选择编码进 JIT 特化；切到此分支首次运行使用 `SKIP_BUILD=0`，之后切换开关可复用同一份 `_C`。节点日志逐 case 打印实际选择。
+
+```bash
+# 同一打点版本对照；每个命令都测 BF16 和优化 MXFP8，并采集块级流水。
+BS_LIST="256 1024" DG_LL_FIRST_GMM2_LOOKAHEAD=2 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
+BS_LIST="256 1024" DG_LL_FIRST_GMM2_LOOKAHEAD=auto SKIP_BUILD=1 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
+```
+
+每次运行后用 `scripts/report_ep64_combine.py --run <时间戳>` 固定本轮。比较相同格式的 `first_gmm2_issue`、`block0_send_done`、`all_send_done` 和无 kernel 打点的 64-rank 延迟。用 `BS_LIST=1024 DG_LL_FIRST_GMM2_LOOKAHEAD=1` 可单独验证大批量的调度假设。
+
 默认 `SKIP_BUILD=0`，启动器每次在 node0 容器内执行一次 `build_ext --inplace` 增量构建。设为 `1` 时，node0 直接导入并核对共享 checkout 中的 `_C`，成功后再通过 SSH 和 `docker exec` 在 8 个容器内各启动 8 个进程。设备 kernel 在首次遇到新形状或 JIT 缓存未命中时仍会编译。构建和 worker 使用 HTTP/HTTPS 代理 `http://141.1.171.5:55667`。容器内 JIT 缓存和 GCC 12 兼容头分别位于 `/tmp/dg_jit_cache_ep64` 和 `/tmp/dg_stdlib_shim`。可用 `PROFILE_SYNC=1 ENABLE_TIMER=1` 采带向量完成等待的诊断流水。
 
 共享盘 `ep64_logs/<时间戳>/` 保存各节点的日志、逐 rank 样本和可选的 trace。汇总先对每个 rank 的 30 次无打点 kernel 求均值，再列出 64 个 rank 均值的平均值和极差（最大减最小）。每个 rank 的 trace JSON 按物理 AI Core 分组，前三行依次是 AIC、AIV0 和 AIV1，下面是本核实际出现的 combine 细分轨道。
