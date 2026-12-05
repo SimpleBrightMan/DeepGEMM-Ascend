@@ -1,8 +1,8 @@
 #pragma once
 
 namespace AscendTimer {
-// v6 replaces the row-issue slot with a completed sender block. Keep the v5 buffer size.
-constexpr int TIMER_PROTOCOL_VERSION = 6;
+// v7 records dispatch M-blocks and complete SwiGLU tiles in the existing buffer layout.
+constexpr int TIMER_PROTOCOL_VERSION = 7;
 enum FixedTiming {
     KERNEL_TIMING_IDX,
     AIV_METADATA,
@@ -14,7 +14,7 @@ enum FixedTiming {
 };
 enum DynamicTimingType {
     AIV_DISPATCH_WAIT,
-    AIV_DISPATCH_ISSUE,
+    AIV_DISPATCH_BLOCK,
     AIV_DISPATCH_SYNC,
     AIV_GMM1_PROLOGUE_ISSUE,
     AIV_GMM2_PROLOGUE_ISSUE,
@@ -24,8 +24,8 @@ enum DynamicTimingType {
     AIC_GMM2_ISSUE,
     AIC_SHARED_GMM1_ISSUE,
     AIC_SHARED_GMM2_ISSUE,
-    AIV_SWIGLU_ISSUE,
-    AIV_SHARED_SWIGLU_ISSUE,
+    AIV_SWIGLU_TILE,
+    AIV_SHARED_SWIGLU_TILE,
     AIV_COMBINE_WAIT,
     AIV_SHARED_GMM2_WAIT,
     AIV_COMBINE_BLOCK,

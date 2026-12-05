@@ -985,6 +985,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             pull.valid_m = pull.expert.advance_to(buffer, pull.pool_block_idx, &expert_m_begin, not metadata_ready);
             if (pull.valid_m == 0)
                 return;
+            if constexpr (kTimer) {
+                if (core_idx >= pull.valid_m)
+                    timer.begin_m_block(AIV_DISPATCH_BLOCK, pull.pool_block_idx, 0);
+            }
             if (expert_m_begin == 0) {
                 pull.src_m_end = kWorkspace.expert_src_m_end.get_ptr(buffer, pull.expert.local_expert_idx * kConfig.src_m_end_gm_stride);
                 // Invalidate only this ready prefix row.
@@ -1023,14 +1027,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if constexpr (kLowLatency) {
                 const auto metadata_ptr = kWorkspace.fast_src_metadata.get_ptr(buffer,
                     kConfig.get_src_metadata_idx(pull.expert.local_expert_idx, src_rank_idx, src_slot_idx, layout::kNumFastSrcSlotsPerExpert));
-                const auto trace = timer.begin(AIV_DISPATCH_WAIT);
                 comm::wait_until([&]() __aicore__ {
                     if (((token_metadata = asc_load_dev(metadata_ptr)) & layout::kRecordArrivalBit) != 0)
                         return true;
                     comm::backoff();
                     return false;
                 }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
-                timer.finish(AIV_DISPATCH_WAIT, trace);
                 asc_store_dev(metadata_ptr, uint64_t{0});
                 token_metadata &= ~uint64_t{layout::kRecordArrivalBit};
             } else {
@@ -1041,7 +1043,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const uint32_t src_token_idx = token_topk_idx / kConfig.num_topk;
 
             // Pull token data and scales
-            TimerScope<kTimer> trace(timer, AIV_DISPATCH_ISSUE);
+            if constexpr (kTimer) {
+                if (m_idx_in_block == core_idx)
+                    timer.begin_m_block(AIV_DISPATCH_BLOCK, pull.pool_block_idx, asc_get_system_cycle());
+            }
             copy_gm_to_ub(ub_pull_token[stage_idx], kWorkspace.input.acts.data.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.hidden),
                           kConfig.hidden, kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
             copy_gm_to_ub(ub_pull_sf[stage_idx].ptr(),
@@ -1069,10 +1074,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
 
         if (pull.m_idx_in_block >= pull.valid_m) {
-            {
-                TimerScope<kTimer> trace(timer, AIV_DISPATCH_SYNC);
-                publish_block_progress(layout::kDispatched, num_shared_m_blocks + pull.pool_block_idx);
+            if constexpr (kTimer) {
+                if (core_idx < pull.valid_m) {
+                    notify<PIPE_MTE3, PIPE_S>(kCommDone);
+                    wait<PIPE_MTE3, PIPE_S>(kCommDone);
+                    timer.finish(AIV_DISPATCH_BLOCK, pull.pool_block_idx);
+                }
             }
+            publish_block_progress(layout::kDispatched, num_shared_m_blocks + pull.pool_block_idx);
             ++ pull.pool_block_idx;
             pull.m_idx_in_block = core_idx;
         }
@@ -1086,6 +1095,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         sched::BlockPhase phase = sched::BlockPhase::kNone;
         uint32_t m_idx_in_block = 0;
         uint32_t num_completed_gemms = 0;  // Advanced by epilogue, paired with num_issued_gemms
+        uint32_t swiglu_trace = 0;  // A tile can span multiple visits to advance_epilogue.
     };
     EpilogueState epi{};
 
@@ -1137,8 +1147,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const uint32_t stage_m_begin = stage_idx * STORE_BLOCK_M;
             const uint32_t stage_valid_m = min(STORE_BLOCK_M, epi.valid_m - stage_m_begin);
             // Load route weights and wait for FIX
-            // The Linear1 wait runs on V; this interval records Scalar issue only.
-            TimerScope<kTimer> trace(timer, is_shared ? AIV_SHARED_SWIGLU_ISSUE : AIV_SWIGLU_ISSUE);
             if (not is_shared) {
                 const auto route_weights = kWorkspace.routed.topk_weights.get_ptr(
                     buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M + stage_m_begin);
@@ -1152,6 +1160,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 wait<PIPE_MTE2, PIPE_V>(kTopkFull);
 
             // Apply SwiGLU and quantize one epilogue stage in place
+            const auto swiglu_event = is_shared ? AIV_SHARED_SWIGLU_TILE : AIV_SWIGLU_TILE;
+            if constexpr (kTimer) {
+                if (stage_idx == 0)
+                    epi.swiglu_trace = timer.begin(swiglu_event);
+            }
             const auto ub_input = ub_accum[stage_idx].ptr();
             const auto ub_output = reinterpret_cast<__ubuf__ float8_e4m3_t*>(ub_input);
             const auto ub_output_sf_ptr = ub_output_sf[stage_idx].ptr();
@@ -1187,6 +1200,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
             if (epi.m_idx_in_block != epi.valid_m)
                 return;
+            if constexpr (kTimer) {
+                notify<PIPE_MTE3, PIPE_S>(kCommDone);
+                wait<PIPE_MTE3, PIPE_S>(kCommDone);
+                timer.finish(swiglu_event, epi.swiglu_trace);
+            }
             epi.m_idx_in_block = 0;
         }
 
@@ -1231,7 +1249,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 ready_cycle = static_cast<int64_t>(asc_get_system_cycle());
             push.valid_m = push.expert.advance_to(buffer, pool_block_idx);
             if constexpr (kTimer)
-                timer.begin_combine_block(pool_block_idx, core_idx < push.valid_m ? ready_cycle : 0);
+                timer.begin_m_block(AIV_COMBINE_BLOCK, pool_block_idx, core_idx < push.valid_m ? ready_cycle : 0);
         }
         const auto src_metadata_base = kWorkspace.routed.src_metadata.get_ptr(buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M);
         const auto src_block = routed_output + kConfig.get_ring_m_idx(pool_block_idx) * kConfig.hidden;

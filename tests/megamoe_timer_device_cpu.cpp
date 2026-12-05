@@ -35,7 +35,7 @@ int main() {
     const auto block = 2 * (FIXED_TIMING_COUNT + AIV_COMBINE_BLOCK * MAX_DYNAMIC_ITER);
     data[block+2] = data[block+3] = 42;  // Warm-up data must not turn the empty block into a slice.
     for (uint32_t m = 0; m < 3; ++m) {
-        timer.begin_combine_block(m, m == 1 ? 0 : static_cast<int64_t>(asc_get_system_cycle()));
+        timer.begin_m_block(AIV_COMBINE_BLOCK, m, m == 1 ? 0 : static_cast<int64_t>(asc_get_system_cycle()));
         if (m != 1)
             timer.finish(AIV_COMBINE_BLOCK, m);
     }
@@ -43,9 +43,17 @@ int main() {
     assert(data[N_TIMING_COUNTER + AIV_COMBINE_BLOCK] == 3);
     assert(data[block] < data[block+1] && data[block+1] < data[block+4] && data[block+4] < data[block+5]);
     assert(data[block+2] == 0 && data[block+3] == 0);
-    timer.begin_combine_block(MAX_DYNAMIC_ITER, 42);
+    timer.begin_m_block(AIV_COMBINE_BLOCK, MAX_DYNAMIC_ITER, 42);
     timer.flush();
     assert(data[N_TIMING_COUNTER + AIV_COMBINE_BLOCK] == MAX_DYNAMIC_ITER + 1);
+
+    timer.begin_m_block(AIV_DISPATCH_BLOCK, 0, 0);  // Tail without any local dispatch payload.
+    timer.begin_m_block(AIV_DISPATCH_BLOCK, 1, asc_get_system_cycle());
+    timer.finish(AIV_DISPATCH_BLOCK, 1);
+    timer.flush();
+    const auto dispatch = 2 * (FIXED_TIMING_COUNT + AIV_DISPATCH_BLOCK * MAX_DYNAMIC_ITER);
+    assert(data[dispatch] == 0 && data[dispatch+1] == 0 && data[dispatch+2] < data[dispatch+3]);
+    assert(data[N_TIMING_COUNTER + AIV_DISPATCH_BLOCK] == 2);
 
     PipelineTimer<true> second(data.data(), 0);
     for (int i = 0; i <= MAX_DYNAMIC_ITER; ++i)

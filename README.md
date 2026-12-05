@@ -181,7 +181,7 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 ```bash
 cd /mnt/share/t00953803/DeepGEMM-Ascend
 bash scripts/run_ep64_fp8_combine.sh
-# 另采每个 rank 的 Timer v6 流水
+# 另采每个 rank 的 Timer v7 流水
 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
 # 复用共享盘上已编译的 _C 并采集流水
 SKIP_BUILD=1 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
@@ -193,7 +193,11 @@ SKIP_BUILD=1 ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
 
 发送侧的 `AIV_COMBINE_BLOCK` 每核、每个 routed M 块记录一条。起点是本核首次观察到该块 GMM2 的所有 N 块就绪，终点是本核最后一行发送后 MTE3→S 等待返回；它包含各行之间交错的工作。一个满块为 256 行，每个 AIV1 发 8 行。尾块只记录有行的核。发送侧不插入量化 V→S 等待。`pool_m_block` 是 rank 内的块号，同一块所有参与核的最晚终点给出该 rank 的发送完成时刻。接收端消费和 reduce 有各自的打点。
 
-流水图隐藏 `KERNEL_TIMING` 和所有 `*_WAIT` 时间条。完整事件及其原始周期保存在 CSV 中。已有的 Timer v5 和 v6 周期 CSV 均可在 CPU 上重新出图。
+`AIV_DISPATCH_BLOCK` 使用同一套 rank 内 M 块号。从本核首个有效行的源 metadata 已就绪、即将提交数据搬运开始，直到最后一个本地行的数据和 scale 经 MTE3 写入 dispatch ring。无行的核和未就绪的探测不产生时间条。
+
+`AIV_SWIGLU_TILE` 和 `AIV_SHARED_SWIGLU_TILE` 各记录一个有效 GMM1 tile 的 epilogue。起点是首个 stage 提交 SwiGLU 前（FIX/权重等待仍排在 V 上），终点是最后一个 stage 的输出和 scale 经 MTE3→S 确认写完。满 tile 的两个半块合在同一条内，区间可包含两次推进间穿插的工作。关闭 timer 后没有这些诊断同步。
+
+流水图隐藏 `KERNEL_TIMING` 和所有 `*_WAIT` 时间条。完整事件及其原始周期保存在 CSV 中。已有的 Timer v5、v6 和 v7 周期 CSV 均可在 CPU 上重新出图。
 
 ```bash
 python3 deep_gemm/mega/timer.py /path/to/rank0000_timer.csv --out-dir /tmp/grouped-traces
@@ -246,7 +250,7 @@ EP64 启动器将主节点显式设置的这三个变量传给所有 worker。�
 
 #### 单机 EP8：采集 Flash EP64 算量模拟的设备侧 timer
 
-设备源码基于官方 `main` 的 `fd5d22d`。此分支采集 v6，解码器兼容 v5。设备缓冲区大小及启动参数与 v5 相同，可以复用此前匹配该分支的原生扩展；采集时更新 Python 和 JIT 头文件。
+设备源码基于官方 `main` 的 `fd5d22d`。此分支采集 v7，解码器兼容 v5/v6，计时缓冲区大小与 v5/v6 相同。
 真实 EP64 共 384 个 routed experts，每 rank 6 个。这里用实际 EP8、48 个 routed experts 保持每 rank 6 个，
 H5120 / I2304 / TopK6；exact balanced 路由下每专家收 BS 条。`shared=1` 是 Flash 配置，`shared=0` 只是附加对照。
 这是单机算量模拟，不是 EP64 通信、拓扑或端到端实测。用 8 张健康独占卡；两版各用独立 JIT 缓存和输出目录。

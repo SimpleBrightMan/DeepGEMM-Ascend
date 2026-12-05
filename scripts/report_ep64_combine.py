@@ -107,7 +107,7 @@ def csv_events(path, rank):
         names = next(reader, [])
         idx = [names.index(k) for k in ('rank', 'core', 'lane', 'family', 'start_cycle', 'end_cycle')]
         block_col = names.index('pool_m_block') if 'pool_m_block' in names else None
-        yield 6 if block_col is not None else 5
+        yield 7 if 'timer_protocol' in names else 6 if block_col is not None else 5
         for row in reader:
             r, core, lane, family, start, end = (row[i] for i in idx)
             if int(r) != rank:
@@ -177,7 +177,7 @@ def read_rank(path, rank):
     lanes = {(core, lane): {} for core in range(32) for lane in LANES}
     ranges = [defaultdict(list) for _ in range(32)]
     events = csv_events(path, rank) if path.suffix == '.csv' else json_events(path, rank)
-    block_capture = next(events) == 6
+    block_capture = next(events) >= 6
     blocks = {}
     for core, lane, family, start, end, block in events:
         if end < start or start < 0 or (core, lane) not in lanes:

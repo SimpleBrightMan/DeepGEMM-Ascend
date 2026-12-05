@@ -22,13 +22,13 @@ public:
     __aicore__ PipelineTimer(__gm__ int64_t* data, uint32_t lane, bool vector_completion = false)
         : data_(data), lane_(lane), vector_completion_(vector_completion) {}
     __aicore__ bool vector_completion() const { return vector_completion_; }
-    __aicore__ void begin_combine_block(uint32_t block, int64_t ready_cycle) {
+    __aicore__ void begin_m_block(DynamicTimingType type, uint32_t block, int64_t ready_cycle) {
         if (data_ == nullptr or lane_ >= N_CORE_COUNT)
             return;
-        counts_[AIV_COMBINE_BLOCK] = block + 1;
+        counts_[type] = block + 1;
         if (block >= MAX_DYNAMIC_ITER)
             return;
-        const uint32_t slot = FIXED_TIMING_COUNT + AIV_COMBINE_BLOCK * MAX_DYNAMIC_ITER + block;
+        const uint32_t slot = FIXED_TIMING_COUNT + type * MAX_DYNAMIC_ITER + block;
         const auto pair = data_ + lane_ * COUNTERS_PER_CORE + 2 * slot;
         asc_store_dev(pair, ready_cycle);
         if (ready_cycle == 0) {
