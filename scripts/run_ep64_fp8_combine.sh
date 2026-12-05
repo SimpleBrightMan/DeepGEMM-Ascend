@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Launch from the node0 host. All containers see the same checkout and results.
 # SEND_AB=1 collects BS256 real/replay sender traces with row-owner offsets 0 and 16.
+# DG_LL_COMBINE_OPTIMIZED_SEND=0 selects the original real BS256 MXFP8 sender.
 set -eo pipefail
 
 nodes=(141.61.54.180 141.61.54.176 141.61.54.172 141.61.54.168
@@ -12,16 +13,20 @@ cann=${CANN_ENV:-/usr/local/Ascend/cann-9.3.0.P257/set_env.sh}
 python=${PY_BIN:-/usr/local/python3.12.13/bin/python}
 base_port=${BASE_PORT:-29600}
 send_ab=${SEND_AB:-0}
+optimized_send=${DG_LL_COMBINE_OPTIMIZED_SEND:-1}
 timer=${ENABLE_TIMER:-$send_ab}
 skip_build=${SKIP_BUILD:-0}  # Set to 1 to reuse the shared checkout's native _C extension.
 sync=${PROFILE_SYNC:-${DG_LL_COMBINE_PROFILE_SYNC:-0}}
 routing=${ROUTING:-balanced}
+check_sender=0
 if [[ $send_ab == 1 ]]; then
+    optimized_send=0  # This report groups senders by their original fixed row ownership.
     num_variants=8
     read -ra batches <<< "${BS_LIST:-256}"
 else
     num_variants=2
     read -ra batches <<< "${BS_LIST:-64 256 1024}"
+    if [[ $optimized_send == 1 && " ${batches[*]} " == *" 256 "* ]]; then check_sender=1; fi
 fi
 
 load_env() {
@@ -42,6 +47,7 @@ run_container() {
     printf -v inner '%q ' env "REPO_DIR=$repo" "LOG_DIR=$logs" "CANN_ENV=$cann" "PY_BIN=$python" \
         "BASE_PORT=$base_port" "BS_LIST=${batches[*]}" "ROUTING=$routing" \
         "ENABLE_TIMER=$timer" "PROFILE_SYNC=$sync" "SKIP_BUILD=$skip_build" "SEND_AB=$send_ab" \
+        "DG_LL_COMBINE_OPTIMIZED_SEND=$optimized_send" \
         bash "$repo/scripts/run_ep64_fp8_combine.sh" "$@"
     printf -v remote 'docker exec %q bash -lc %q' "$container" "$inner"
     ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=no "${nodes[node]}" "$remote"
@@ -59,8 +65,15 @@ build_extension() {
         if [[ -f /usr/include/elfutils/libdwfl.h ]]; then export CPATH="${CPATH:+$CPATH:}/usr/include"; fi
     fi
     local -a build_args=(build_ext --inplace)
-    # The new host bindings live in headers. Non-Ninja builds may otherwise reuse the old extension.
-    if [[ $send_ab == 1 ]]; then build_args+=(--force); fi
+    # Host-header edits can be missed by non-Ninja builds.
+    if [[ $send_ab == 1 ]]; then
+        build_args+=(--force)
+    elif [[ $check_sender == 1 ]]; then
+        local extension=deep_gemm/_C$("$python" -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')
+        if [[ csrc/jit_kernels/mega_moe.hpp -nt $extension ]] || ! LC_ALL=C grep -aFqs DG_LL_COMBINE_OPTIMIZED_SEND "$extension"; then
+            build_args+=(--force)
+        fi
+    fi
     DG_SKIP_BUILD=0 DG_USE_LOCAL_VERSION=0 "$python" setup.py "${build_args[@]}"
 }
 
@@ -74,10 +87,16 @@ prepare_extension() {
         flock 9
         build_extension
     fi
-    "$python" -c 'import pathlib,deep_gemm; p=pathlib.Path(deep_gemm._C.__file__).resolve(); assert p.parent == pathlib.Path.cwd()/"deep_gemm", p; print(p)' || {
+    local extension
+    extension=$("$python" -c 'import pathlib,deep_gemm; p=pathlib.Path(deep_gemm._C.__file__).resolve(); assert p.parent == pathlib.Path.cwd()/"deep_gemm", p; print(p)') || {
         echo "Could not load _C from $repo/deep_gemm. Use SKIP_BUILD=0 to build it on node0." >&2
         return 1
     }
+    echo "$extension"
+    if [[ $check_sender == 1 ]] && ! LC_ALL=C grep -aFq DG_LL_COMBINE_OPTIMIZED_SEND "$extension"; then
+        echo "The native extension lacks the BS256 sender selector. Rebuild with SKIP_BUILD=0." >&2
+        return 1
+    fi
     if [[ $send_ab == 1 ]]; then
         "$python" -c 'from deep_gemm._C import _get_mega_moe_send_routes, _set_mega_moe_replay_routes' || {
             echo "SEND_AB requires the send-route bindings. Rebuild the current checkout with SKIP_BUILD=0." >&2
@@ -94,6 +113,7 @@ run_case() {
                       --routing "$routing" --num-tokens "${batches[@]}" --output-tag "$tag")
     export MASTER_PORT="$port" DG_MEGA_MOE_LL_COMBINE="$mode" DG_LL_COMBINE_PROFILE_SYNC="$sync"
     export DG_LL_FP8_COMBINE=0 DG_LL_COMBINE_SEND_REPLAY=0 DG_LL_COMBINE_SEND_OFFSET="$offset"
+    export DG_LL_COMBINE_OPTIMIZED_SEND="$optimized_send"
     if [[ $mode == mxfp8 ]]; then export DG_LL_FP8_COMBINE=1; fi
     if [[ $send_ab == 1 ]]; then
         local root="$dir/send_ab" variant="${mode}_${kind}_offset${offset}"
@@ -109,6 +129,9 @@ run_case() {
         logfile="$out/worker.log"
         echo "SEND_AB $variant node$node port=$port"
     else
+        if [[ $mode == mxfp8 && $check_sender == 1 ]]; then
+            options+=(--check-optimized-send)
+        fi
         options+=(--samples-dir "$dir/${mode}_samples_$tag")
         if [[ $timer == 1 ]]; then options+=(--timer-dir "$dir/${mode}_timer_$tag"); fi
         logfile="$dir/${mode}_$tag.log"
@@ -162,6 +185,7 @@ summarize() {
         "$python" "$repo/scripts/report_ep64_send_ab.py" "$logs/$ts/send_ab"
         return
     fi
+    echo "BS256 real MXFP8 DG_LL_COMBINE_OPTIMIZED_SEND=$optimized_send"
     "$python" - "$logs/$ts" "$ts" "${batches[@]}" <<'PY'
 from pathlib import Path
 import math
@@ -200,8 +224,8 @@ for bs in batches:
 PY
 }
 
-[[ $skip_build =~ ^[01]$ && $send_ab =~ ^[01]$ && $timer =~ ^[01]$ && $sync =~ ^[01]$ ]] || {
-    echo 'SKIP_BUILD, SEND_AB, ENABLE_TIMER and PROFILE_SYNC must be 0 or 1' >&2; exit 2;
+[[ $skip_build =~ ^[01]$ && $send_ab =~ ^[01]$ && $timer =~ ^[01]$ && $sync =~ ^[01]$ && $optimized_send =~ ^[01]$ ]] || {
+    echo 'SKIP_BUILD, SEND_AB, ENABLE_TIMER, PROFILE_SYNC and DG_LL_COMBINE_OPTIMIZED_SEND must be 0 or 1' >&2; exit 2;
 }
 if [[ $send_ab == 1 && ( ${batches[*]} != 256 || $routing != balanced || $timer != 1 ) ]]; then
     echo 'SEND_AB=1 requires BS_LIST=256, ROUTING=balanced and ENABLE_TIMER=1 (defaults in SEND_AB mode)' >&2
@@ -220,7 +244,7 @@ esac
 ts=$(date +%Y%m%d_%H%M%S_%N)
 mkdir -p "$logs"
 mkdir "$logs/$ts"
-echo "EP64 logs: $logs/$ts"
+echo "EP64 logs: $logs/$ts (DG_LL_COMBINE_OPTIMIZED_SEND=$optimized_send)"
 run_container 0 --build 2>&1 | tee "$logs/$ts/build_node0_$ts.log"
 pids=()
 for node in "${!nodes[@]}"; do

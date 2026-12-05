@@ -58,26 +58,33 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
         else
             DJ_HOST_ASSERT(mode == "bf16", "DG_MEGA_MOE_LL_COMBINE must be mxfp8, bf16 or half_bf16");
     }
-    const auto diagnostic_switch = [](const char* name, std::string_view enabled) {
+    const auto read_switch = [](const char* name, std::string_view enabled, bool default_value = false) {
         const char* value = std::getenv(name);
-        if (value == nullptr or std::string_view(value) == "0")
+        if (value == nullptr)
+            return default_value;
+        if (std::string_view(value) == "0")
             return false;
         DJ_HOST_ASSERT(std::string_view(value) == enabled, "{} must be 0 or {}", name, enabled);
         return true;
     };
-    const unsigned send_offset = diagnostic_switch("DG_LL_COMBINE_SEND_OFFSET", "16") ? 16u : 0u;
-    const bool send_replay = diagnostic_switch("DG_LL_COMBINE_SEND_REPLAY", "1");
+    const unsigned send_offset = read_switch("DG_LL_COMBINE_SEND_OFFSET", "16") ? 16u : 0u;
+    const bool send_replay = read_switch("DG_LL_COMBINE_SEND_REPLAY", "1");
     DJ_HOST_ASSERT(is_low_latency or (send_offset == 0 and not send_replay), "Combine sender diagnostics require low_latency=True");
+    const bool ep64_bs256 = config.num_ranks == 64 and args.num_tokens == 256 and config.num_max_tokens_per_rank == 256 and
+                            config.hidden == 5120 and config.num_topk == 6 and config.num_experts == 384 and
+                            config.num_shared_experts == 1 and args.y.scalar_type() == torch::kBFloat16 and args.rms_weight == nullptr;
+    // Group scale extraction and balance row ownership on the measured production shape.
+    const bool optimize_send = ep64_bs256 and std::string_view(combine_format) == "MxFp8Optimized" and
+                               not send_replay and send_offset == 0 and read_switch("DG_LL_COMBINE_OPTIMIZED_SEND", "1", true);
     if (send_replay) {
-        DJ_HOST_ASSERT(config.num_ranks == 64 and args.num_tokens == 256 and config.num_max_tokens_per_rank == 256 and
-                       config.hidden == 5120 and config.num_topk == 6 and config.num_experts == 384 and
-                       config.num_shared_experts == 1 and args.y.scalar_type() == torch::kBFloat16 and args.rms_weight == nullptr,
+        DJ_HOST_ASSERT(ep64_bs256,
                        "Send replay requires EP64, BS/capacity 256, H=5120, E=384, topk=6, shared=1 and BF16 output without RMSNorm");
         DJ_HOST_ASSERT(std::string_view(combine_format) == "BFloat16" or std::string_view(combine_format) == "MxFp8Optimized",
                        "Send replay requires BF16 or optimized MXFP8 combine");
         DJ_HOST_ASSERT(args.replay_routes != nullptr or runtime->get_dry_run(), "Send replay requires captured destination rows");
     }
-    const auto sender_template_args = (send_replay or send_offset != 0) ? std::format(", {}, {}", send_offset, send_replay) : "";
+    const auto sender_template_args = (optimize_send or send_replay or send_offset != 0)
+        ? std::format(", {}, {}, {}", send_offset, send_replay, optimize_send) : "";
     const auto code = std::format(R"(
 #include <deep_gemm/mega_moe.hpp>
 

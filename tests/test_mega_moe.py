@@ -5,6 +5,7 @@ import os
 from itertools import groupby, product
 from pathlib import Path
 import sys
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -301,6 +302,25 @@ def sync_before_forward(group):
         dist.all_reduce(torch.ones(1, device='npu', dtype=torch.float32), group=group)
 
 
+def check_optimized_send(case):
+    # Use distinct output buffers and identical real input and routing, outside profiled launches.
+    group = case.buffer.group
+    legacy = torch.full_like(case.y, float('nan'))
+    with patch.dict(os.environ, DG_LL_COMBINE_OPTIMIZED_SEND='0'):
+        sync_before_forward(group)
+        case.run_fused(out=legacy, low_latency=True)
+    case.y.zero_()
+    sync_before_forward(group)
+    case.run_fused(low_latency=True)
+    mismatches = (case.y.view(torch.int16) != legacy.view(torch.int16)).sum(dtype=torch.int32)
+    dist.all_reduce(mismatches, group=group)
+    count = mismatches.item()
+    if count:
+        raise ValueError(f'Optimized BS256 sender changed {count} output elements across EP64')
+    if group.rank() == 0:
+        print('Optimized BS256 sender matches the original MXFP8 sender bit-for-bit on all 64 ranks', flush=True)
+
+
 def benchmark(case, skip_baseline_timing=False, low_latency=None, sample_csv=None):
     sync_before_forward(case.buffer.group)
     profile = partial(bench_msprof, kernel_names='mega_moe_impl', barrier_comm_profiling=True, backend='fast')
@@ -355,6 +375,8 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None, sample_csv=Non
 
 def test(local_rank, args):
     rank, num_ranks, group = init_dist(local_rank, args.num_processes)
+    if args.check_optimized_send and num_ranks != 64:
+        raise ValueError('--check-optimized-send requires EP64')
     reference = None
     if args.send_ab:
         from ep64_send_ab import check_on_all_ranks, load_reference, record_real_capture
@@ -407,6 +429,9 @@ def test(local_rank, args):
                 for config in configs[local_rank::args.num_processes]:
                     prepare(config[3])
                     case.run_fused(low_latency=args.low_latency)
+                    if args.check_optimized_send and config[3] == 256:
+                        with patch.dict(os.environ, DG_LL_COMBINE_OPTIMIZED_SEND='0'):
+                            case.run_fused(low_latency=True)
                     if timer is not None:
                         # Compile timer-on before any rank enters the collective kernel.
                         case.run_fused(low_latency=args.low_latency, timer=timer)
@@ -426,6 +451,8 @@ def test(local_rank, args):
                 if local_rank == 0:
                     print(f'{config} | ', end='', flush=True)
                 prepare(num_tokens)
+                if args.check_optimized_send and num_tokens == 256:
+                    check_optimized_send(case)
                 if not args.skip_correctness:
                     sync_before_forward(group)
                     if case_idx == 1 and case.rms_weight is not None:
@@ -498,6 +525,8 @@ if __name__ == '__main__':
                         help='warm up 10 timer-on forwards per case, then export the 11th to rank-local CSV and JSON')
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
+    parser.add_argument('--check-optimized-send', action='store_true',
+                        help='compare real BS256 MXFP8 outputs bit-for-bit with the previous sender before timing')
     parser.add_argument('--send-ab', action='store_true', help='collect the EP64 BS256 sender experiment')
     parser.add_argument('--send-ab-reference-dir', type=Path, help='timer directory from an offset-0 real capture')
     args = parser.parse_args()
@@ -521,7 +550,15 @@ if __name__ == '__main__':
 
     offset = os.getenv('DG_LL_COMBINE_SEND_OFFSET', '0')
     replay = os.getenv('DG_LL_COMBINE_SEND_REPLAY', '0')
+    if args.check_optimized_send:
+        target = [c for c in args.configs if c[3] == 256]
+        if (not target or any(c[0][0] != 5120 or c[1:5] != (384, 6, 256, 1) or c[5] not in (None, 256) for c in target)
+                or args.low_latency is not True or args.rms_norm or args.out_dtype != 'bfloat16' or args.send_ab
+                or os.getenv('DG_MEGA_MOE_LL_COMBINE', 'mxfp8') != 'mxfp8' or os.getenv('DG_LL_FP8_COMBINE') != '1'
+                or os.getenv('DG_LL_COMBINE_OPTIMIZED_SEND', '1') != '1'):
+            parser.error('--check-optimized-send requires the optimized real MXFP8 BS256 configuration')
     if args.send_ab:
+        os.environ['DG_LL_COMBINE_OPTIMIZED_SEND'] = '0'
         if (args.configs != [((5120, 2304), 384, 6, 256, 1, None, 10.0)] or args.routing != 'balanced'
                 or args.low_latency is not True or args.rms_norm or args.out_dtype != 'bfloat16'
                 or args.num_processes != 8 or args.timer_dir is None or not args.skip_baseline):

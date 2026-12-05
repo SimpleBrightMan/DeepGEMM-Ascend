@@ -159,13 +159,14 @@ __simd_callee__ inline void load_as_float(vector_float& value, __ubuf__ rmsnorm_
 
 // E4M3 combine uses an E8M0 scale for each 32-channel group. The shared
 // exponent is the maximum BF16 exponent minus E4M3 emax, as in ops-transformer.
-template <uint32_t kHidden, bool kInPlace = false>
+template <uint32_t kHidden, bool kInPlace = false, bool kGroupedQuant = false>
 __simd_vf__ inline void vf_quantize_combine_row(__ubuf__ bfloat16_t* input, __ubuf__ uint8_t* output,
                                                 __ubuf__ uint8_t* scale_scratch = nullptr) {
     constexpr uint32_t kGroup = layout::kCombineMxGroup;
     constexpr uint32_t kPair = 2 * kGroup;
     static_assert(kHidden % kPair == 0);
     static_assert(not kInPlace or layout::supports_inplace_combine(kHidden));
+    static_assert(not kGroupedQuant or (kInPlace and kGroup == 32 and sizeof(vector_uint16_t) == 256));
     // In-place payload stores trail the input reader. Scales need a separate
     // destination until every BF16 channel has been consumed.
     const auto scale_output = kInPlace ? scale_scratch : output + kHidden;
@@ -182,6 +183,23 @@ __simd_vf__ inline void vf_quantize_combine_row(__ubuf__ bfloat16_t* input, __ub
     asc_duplicate_scalar(inverse_bias, 0x7f000000u);  // Two FP32 exponent biases.
     asc_duplicate_scalar(zero, 0u);
     asc_duplicate_scalar(fp32_nan, 0x7fc00000u);
+    const auto encode_scale = [&](vector_uint32_t amax, vector_uint32_t& scale, vector_uint32_t& reciprocal) __simd_callee__ {
+        asc_max_scalar(scale, amax, 0x04000000u, full);
+        asc_add_scalar(reinterpret_cast<vector_int32_t&>(scale),
+                       reinterpret_cast<vector_int32_t&>(scale), -0x04000000, full);
+        asc_sub(reciprocal, inverse_bias, scale, full);
+        const auto nonfinite = asc_eq(amax, exponent_mask, full);
+        asc_select(scale, exponent_mask, scale, nonfinite);
+        asc_select(reciprocal, zero, reciprocal, asc_eq(amax, zero, full));
+        asc_select(reciprocal, fp32_nan, reciprocal, nonfinite);
+    };
+    vector_uint16_t bf16_exponent_mask;
+    vector_uint32_t group_indices[2];
+    if constexpr (kGroupedQuant) {
+        asc_duplicate_scalar(bf16_exponent_mask, uint16_t(0x7f80));
+        asc_shiftright_scalar(group_indices[0], reinterpret_cast<vector_uint32_t&>(lane), 5, full);
+        asc_add_scalar(group_indices[1], group_indices[0], 2u, full);
+    }
     if constexpr (kHidden / kGroup % kDataBlockBytes != 0) {
         vector_uint8_t zeros;
         asc_duplicate_scalar(zeros, uint8_t{0});
@@ -198,24 +216,45 @@ __simd_vf__ inline void vf_quantize_combine_row(__ubuf__ bfloat16_t* input, __ub
             asc_loadalign(bf16, input + base);
         asc_intlv(reinterpret_cast<vector_bfloat16_t&>(values[0]),
                   reinterpret_cast<vector_bfloat16_t&>(values[1]), zero_bf16, bf16);
+        vector_uint32_t group_reciprocals;
+        if constexpr (kGroupedQuant) {
+            // A 32-byte datablock holds 16 BF16 channels. Pair adjacent datablock
+            // maxima to form four MX32 exponents in the low lanes, in wire order.
+            const auto full_b16 = asc_create_mask_b16(PAT_ALL);
+            vector_uint16_t half_max, even, odd;
+            asc_and(half_max, reinterpret_cast<vector_uint16_t&>(bf16), bf16_exponent_mask, full_b16);
+            asc_reduce_max_datablock(half_max, half_max, full_b16);
+            asc_deintlv(even, odd, half_max, half_max);
+            asc_max(even, even, odd, full_b16);
+            vector_uint32_t amax, unused, scale;
+            asc_intlv(reinterpret_cast<vector_uint16_t&>(amax), reinterpret_cast<vector_uint16_t&>(unused),
+                      reinterpret_cast<vector_uint16_t&>(zero_bf16), even);
+            encode_scale(amax, scale, group_reciprocals);
+
+            vector_uint16_t codes16;
+            vector_uint8_t codes8;
+            asc_shiftright_scalar(scale, scale, 23, full);
+            asc_pack_to_low(codes16, scale);
+            asc_pack_to_low(codes8, codes16);
+            asc_storealign_1st(reinterpret_cast<__ubuf__ uint32_t*>(scale_output),
+                               reinterpret_cast<vector_uint32_t&>(codes8), base / (2 * kPair));
+        }
         #pragma unroll
         for (uint32_t pair = 0; pair < 2; ++ pair) {
-            vector_uint32_t amax, high, scale, reciprocal;
-            asc_abs(reinterpret_cast<vector_float&>(amax), values[pair], full);
-            asc_and(amax, amax, exponent_mask, full);
-            asc_reduce_max(high, amax, high_group);
-            asc_reduce_max(amax, amax, low_group);
-            asc_duplicate(amax, amax, full);
-            asc_duplicate(high, high, full);
-            asc_select(amax, amax, high, low_group);
-            asc_max_scalar(scale, amax, 0x04000000u, full);
-            asc_add_scalar(reinterpret_cast<vector_int32_t&>(scale),
-                           reinterpret_cast<vector_int32_t&>(scale), -0x04000000, full);
-            asc_sub(reciprocal, inverse_bias, scale, full);
-            const auto nonfinite = asc_eq(amax, exponent_mask, full);
-            asc_select(scale, exponent_mask, scale, nonfinite);
-            asc_select(reciprocal, zero, reciprocal, asc_eq(amax, zero, full));
-            asc_select(reciprocal, fp32_nan, reciprocal, nonfinite);
+            vector_uint32_t scale, reciprocal;
+            if constexpr (kGroupedQuant) {
+                asc_gather(reciprocal, group_reciprocals, group_indices[pair]);
+            } else {
+                vector_uint32_t amax, high;
+                asc_abs(reinterpret_cast<vector_float&>(amax), values[pair], full);
+                asc_and(amax, amax, exponent_mask, full);
+                asc_reduce_max(high, amax, high_group);
+                asc_reduce_max(amax, amax, low_group);
+                asc_duplicate(amax, amax, full);
+                asc_duplicate(high, high, full);
+                asc_select(amax, amax, high, low_group);
+                encode_scale(amax, scale, reciprocal);
+            }
             asc_mul(values[pair], values[pair], reinterpret_cast<vector_float&>(reciprocal), full);
             // Clip the finite E4M3 range before casting: the next encoding is NaN.
             constexpr float kE4M3Max = 448.0f;
@@ -227,13 +266,16 @@ __simd_vf__ inline void vf_quantize_combine_row(__ubuf__ bfloat16_t* input, __ub
             const uint32_t channel = base + pair * kPair;
             asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ uint32_t*>(output + channel),
                                         reinterpret_cast<vector_uint32_t&>(packed), full);
-            asc_shiftright_scalar(scale, scale, 23, full);
-            asc_gather(high, scale, high_lane);
-            vector_uint8_t scale_pair, unused;
-            asc_intlv(scale_pair, unused, reinterpret_cast<vector_uint8_t&>(scale),
-                      reinterpret_cast<vector_uint8_t&>(high));
-            asc_storealign_1st(reinterpret_cast<__ubuf__ uint16_t*>(scale_output),
-                               reinterpret_cast<vector_uint16_t&>(scale_pair), channel / kPair);
+            if constexpr (not kGroupedQuant) {
+                asc_shiftright_scalar(scale, scale, 23, full);
+                vector_uint32_t high;
+                asc_gather(high, scale, high_lane);
+                vector_uint8_t scale_pair, unused;
+                asc_intlv(scale_pair, unused, reinterpret_cast<vector_uint8_t&>(scale),
+                          reinterpret_cast<vector_uint8_t&>(high));
+                asc_storealign_1st(reinterpret_cast<__ubuf__ uint16_t*>(scale_output),
+                                   reinterpret_cast<vector_uint16_t&>(scale_pair), channel / kPair);
+            }
         }
     }
     if constexpr (kInPlace) {

@@ -881,7 +881,7 @@ __simd_vf__ inline void vf_init_combine_replay_row(__ubuf__ uint32_t* row) {
 
 // AIV1: epilogue, dispatch, and combine
 template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, CombineWireFormat kWireFormat,
-          typename rmsnorm_type, bool kTimer, uint32_t kSendOffset, bool kSendReplay>
+          typename rmsnorm_type, bool kTimer, uint32_t kSendOffset, bool kSendReplay, bool kOptimizeSend>
 __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                           uint32_t num_tokens, uint32_t rank_idx,
                                           CombineReduceState<kWorkspace>& reduce,
@@ -926,6 +926,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         layout::supports_inplace_combine(kConfig.hidden);
     static_assert(kSendOffset == 0 or (kLowLatency and kSendOffset < kNumAICores));
     static_assert(not kSendReplay or (kLowLatency and (kWireFormat == CombineWireFormat::BFloat16 or kInplacePush)));
+    static_assert(not kOptimizeSend or (kLowLatency and kInplacePush and not kSendReplay and
+                  kSendOffset == 0 and kNumAICores == 32));
     constexpr uint32_t kMxBytes = layout::combine_mxfp8_row_bytes(kConfig.hidden);
     constexpr uint32_t kPushScratch = (kMxFp8 and not kInplacePush) ? kMxBytes : 0;
     constexpr uint32_t kPushBF16Elements = kConfig.hidden + kPushScratch / sizeof(bfloat16_t);
@@ -1289,6 +1291,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         for (uint32_t step_idx = 0; step_idx < (kLowLatency ? 1u : kNumCommRowsPerStep) and push.m_idx_in_block < push.valid_m; ++ step_idx) {
             const uint32_t m_idx_in_block = push.m_idx_in_block;
             push.m_idx_in_block += kNumAICores;
+            // Swap the two 16-core halves on alternate 32-row stripes. Each core
+            // serves both destination groups while each valid row still has exactly one sender.
+            if constexpr (kOptimizeSend)
+                push.m_idx_in_block ^= kNumAICores / 2;
             const uint32_t stage_idx = push.stage_idx;
             if (++ push.stage_idx == num_push_stages)
                 push.stage_idx = 0;
@@ -1315,7 +1321,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 if constexpr (not kSendReplay) {
                     constexpr ub_ptr<uint8_t> ub_push_scale_scratch(1, layout::kCombineScaleScratchBytes, kCombineScaleScratchAddr);
                     asc_lock(PIPE_V, stage_idx);
-                    vf_quantize_combine_row<kConfig.hidden, true>(
+                    vf_quantize_combine_row<kConfig.hidden, true, kOptimizeSend>(
                         ub_push_token[stage_idx].ptr(), packed, ub_push_scale_scratch.ptr());
                     asc_unlock(PIPE_V, stage_idx);
                 }
@@ -1443,7 +1449,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
           uint32_t kNumMaxTokensPerRank, uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t, bool kRMSNorm = false,
-          CombineWireFormat kWireFormat = CombineWireFormat::BFloat16, bool kTimer = false, uint32_t kSendOffset = 0, bool kSendReplay = false>
+          CombineWireFormat kWireFormat = CombineWireFormat::BFloat16, bool kTimer = false, uint32_t kSendOffset = 0,
+          bool kSendReplay = false, bool kOptimizeSend = false>
 __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp,
                                             layout::SymBuffer sym_buffer,
@@ -1538,7 +1545,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
             asc_sync_inter_wait(PIPE_V, kCombinePushRetiredID);
     } else {
         // AIV1: epilogue, communication, and early reduction
-        aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kWireFormat, rmsnorm_type, kTimer, kSendOffset, kSendReplay>(
+        aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kWireFormat, rmsnorm_type, kTimer, kSendOffset, kSendReplay, kOptimizeSend>(
             buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps, timer, replay_routes);
     }
     // Handoff read retirement without waiting for the final output stores.
