@@ -18,6 +18,7 @@ LANES = ('AIC', 'AIV0', 'AIV1')
 RANKS = set(range(64))
 SEND, REDUCE = 'AIV_COMBINE_ISSUE', 'AIV_REDUCE_ISSUE'
 BLOCK = 'AIV_COMBINE_BLOCK'
+TILE_LEAD = 'AIV_COMBINE_TILE_LEAD'
 KERNEL = 'KERNEL_TIMING'
 STAMP = r'\d{8}_\d{6}(?:_\d+)?'
 LIMIT = 60_000  # Leave room for comment formatting and CRLF conversion.
@@ -102,13 +103,15 @@ def csv_events(path, rank):
         names = next(reader, [])
         idx = [names.index(k) for k in ('rank', 'core', 'lane', 'family', 'start_cycle', 'end_cycle')]
         block_col = names.index('pool_m_block') if 'pool_m_block' in names else None
-        yield 7 if 'timer_protocol' in names else 6 if block_col is not None else 5
+        early_col = names.index('early_quant_tiles') if 'early_quant_tiles' in names else None
+        yield 8 if early_col is not None else 7 if 'timer_protocol' in names else 6 if block_col is not None else 5
         for row in reader:
             r, core, lane, family, start, end = (row[i] for i in idx)
             if int(r) != rank:
                 raise ValueError(f'CSV contains rank {r}, expected {rank}')
             block = int(row[block_col]) if family == BLOCK and block_col is not None else None
-            yield int(core), lane, family, int(start), int(end), block
+            early = int(row[early_col]) if family == TILE_LEAD and early_col is not None else None
+            yield int(core), lane, family, int(start), int(end), block, early
 
 
 def json_events(path, rank):
@@ -150,7 +153,7 @@ def json_events(path, rank):
             family = e.get('args', {}).get('event_family') or re.sub(r'_\d+$', '', e['name'])
             start = round(e['ts'] * 1000)
             block = e.get('args', {}).get('pool_m_block') if family == BLOCK else None
-            yield core, lane, family, start, start + round(e['dur'] * 1000), block
+            yield core, lane, family, start, start + round(e['dur'] * 1000), block, e.get('args', {}).get('early_quant_tiles')
 
 
 def merged(intervals):
@@ -174,13 +177,18 @@ def read_rank(path, rank):
     events = csv_events(path, rank) if path.suffix == '.csv' else json_events(path, rank)
     block_capture = next(events) >= 6
     blocks = {}
-    for core, lane, family, start, end, block in events:
+    tile_lead = []
+    for core, lane, family, start, end, block, early in events:
         if end < start or start < 0 or (core, lane) not in lanes:
             raise ValueError('Invalid interval or lane')
         stats = lanes[core, lane].setdefault(family, [0, 0, start, end])
         stats[0] += 1
         stats[1] += end - start
         stats[2], stats[3] = min(stats[2], start), max(stats[3], end)
+        if family == TILE_LEAD:
+            if lane != 'AIV1' or not isinstance(early, int) or not 0 <= early < 20:
+                raise ValueError('Invalid early quantization count')
+            tile_lead.append((early, (end-start)/1000))
         if family == BLOCK:
             if lane != 'AIV1' or not isinstance(block, int) or block < 0:
                 raise ValueError('Invalid sender block ID or lane')
@@ -226,6 +234,7 @@ def read_rank(path, rank):
                 metrics['post_block' if block_capture else 'post_send'] = lanes[c, 'AIV1'][KERNEL][3] - send[3]
         lanes[c, 'metrics'] = metrics
     lanes['blocks'] = blocks if block_capture else None
+    lanes['tile_lead'] = tile_lead
     return lanes, origin, full
 
 
@@ -380,6 +389,13 @@ def analyze(bs, traces, samples, directory, run):
             for block, (mask, first, last) in (data[mode][r][0]['blocks'] or {}).items()
         ]
         if block_times:
+            lead = [v for rank in paired for v in data[mode][rank][0]['tile_lead']]
+            if lead:
+                early, windows = zip(*lead)
+                out.append(f'{mode} tile_quant: coreBlocks={len(lead)} withEarly={sum(n>0 for n in early)} '
+                           f'earlyTilesMean={mean(early):.2f}/20 earlyTilesP50={percentile(early,.5):.1f} '
+                           f'firstToAllReadyUsP50={percentile(windows,.5):.3f} firstToAllReadyUsP95={percentile(windows,.95):.3f}')
+                out.append('Early tiles were submitted before this core first observed all 20 FIX tiles ready; this counts issue, not Vector completion.')
             milestones = defaultdict(list)
             send_by_half = defaultdict(list)
             for rank in paired:

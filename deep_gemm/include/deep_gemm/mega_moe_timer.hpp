@@ -1,8 +1,8 @@
 #pragma once
 
 namespace AscendTimer {
-// v7 records dispatch M-blocks and complete SwiGLU tiles in the existing buffer layout.
-constexpr int TIMER_PROTOCOL_VERSION = 7;
+// v8 reuses two retired sender slots for the tile-ready window and its per-block count.
+constexpr int TIMER_PROTOCOL_VERSION = 8;
 enum FixedTiming {
     KERNEL_TIMING_IDX,
     AIV_METADATA,
@@ -31,8 +31,8 @@ enum DynamicTimingType {
     AIV_COMBINE_BLOCK,
     AIV_REDUCE_ISSUE,
     // Former per-row sender slots are reserved for the layout shared with v5.
-    AIV_COMBINE_LOAD_ISSUE,
-    AIV_COMBINE_QUANT_ISSUE,
+    AIV_COMBINE_TILE_LEAD,
+    AIV_COMBINE_TILE_META,
     AIV_COMBINE_PUSH_ISSUE,
     AIV_COMBINE_RECV_ISSUE,
     AIV_COMBINE_DEQUANT_REDUCE_ISSUE,

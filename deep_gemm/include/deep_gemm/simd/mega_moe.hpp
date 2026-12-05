@@ -159,16 +159,13 @@ __simd_callee__ inline void load_as_float(vector_float& value, __ubuf__ rmsnorm_
 
 // E4M3 combine uses an E8M0 scale for each 32-channel group. The shared
 // exponent is the maximum BF16 exponent minus E4M3 emax, as in ops-transformer.
-template <uint32_t kHidden, bool kInPlace = false>
-__simd_vf__ inline void vf_quantize_combine_row(__ubuf__ bfloat16_t* input, __ubuf__ uint8_t* output,
-                                                __ubuf__ uint8_t* scale_scratch = nullptr) {
+template <uint32_t kHidden, bool kInPlace>
+__simd_callee__ inline void quantize_combine_channels(__ubuf__ bfloat16_t* input, __ubuf__ uint8_t* output,
+                                                      __ubuf__ uint8_t* scale_output, uint32_t first_scale_pair) {
     constexpr uint32_t kGroup = layout::kCombineMxGroup;
     constexpr uint32_t kPair = 2 * kGroup;
     static_assert(kHidden % kPair == 0);
     static_assert(not kInPlace or layout::supports_inplace_combine(kHidden));
-    // In-place payload stores trail the input reader. Scales need a separate
-    // destination until every BF16 channel has been consumed.
-    const auto scale_output = kInPlace ? scale_scratch : output + kHidden;
     const auto low_group = asc_create_mask_b32(PAT_VL32);
     const auto full = asc_create_mask_b32(PAT_VL64);
     const auto high_group = asc_not(low_group, full);
@@ -182,12 +179,6 @@ __simd_vf__ inline void vf_quantize_combine_row(__ubuf__ bfloat16_t* input, __ub
     asc_duplicate_scalar(inverse_bias, 0x7f000000u);  // Two FP32 exponent biases.
     asc_duplicate_scalar(zero, 0u);
     asc_duplicate_scalar(fp32_nan, 0x7fc00000u);
-    if constexpr (kHidden / kGroup % kDataBlockBytes != 0) {
-        vector_uint8_t zeros;
-        asc_duplicate_scalar(zeros, uint8_t{0});
-        asc_storealign(scale_output + (kHidden / kGroup / kDataBlockBytes) * kDataBlockBytes,
-                       zeros, asc_create_mask_b8(PAT_VL32));
-    }
 
     for (uint32_t base = 0; base < kHidden; base += 2 * kPair) {
         vector_bfloat16_t bf16;
@@ -233,15 +224,43 @@ __simd_vf__ inline void vf_quantize_combine_row(__ubuf__ bfloat16_t* input, __ub
             asc_intlv(scale_pair, unused, reinterpret_cast<vector_uint8_t&>(scale),
                       reinterpret_cast<vector_uint8_t&>(high));
             asc_storealign_1st(reinterpret_cast<__ubuf__ uint16_t*>(scale_output),
-                               reinterpret_cast<vector_uint16_t&>(scale_pair), channel / kPair);
+                               reinterpret_cast<vector_uint16_t&>(scale_pair), first_scale_pair + channel / kPair);
         }
     }
+}
+
+template <uint32_t kHidden, bool kInPlace = false>
+__simd_vf__ inline void vf_quantize_combine_row(__ubuf__ bfloat16_t* input, __ubuf__ uint8_t* output,
+                                                __ubuf__ uint8_t* scale_scratch = nullptr) {
+    constexpr uint32_t kGroup = layout::kCombineMxGroup;
+    const auto scale_output = kInPlace ? scale_scratch : output + kHidden;
+    if constexpr (kHidden / kGroup % kDataBlockBytes != 0) {
+        vector_uint8_t zeros;
+        asc_duplicate_scalar(zeros, uint8_t{0});
+        asc_storealign(scale_output + (kHidden / kGroup / kDataBlockBytes) * kDataBlockBytes,
+                       zeros, asc_create_mask_b8(PAT_VL32));
+    }
+    quantize_combine_channels<kHidden, kInPlace>(input, output, scale_output, 0);
     if constexpr (kInPlace) {
         asc_mem_bar(VST_VLD);
         vector_uint16_t scales;
         asc_loadalign(scales, reinterpret_cast<__ubuf__ uint16_t*>(scale_output));
         uint32_t words = aligned(kHidden / kGroup, kDataBlockBytes) / sizeof(uint16_t);
         asc_storealign(reinterpret_cast<__ubuf__ uint16_t*>(output + kHidden), scales, asc_update_mask_b16(words));
+    }
+}
+
+template <uint32_t kHidden>
+__simd_vf__ inline void vf_quantize_combine_tile(__ubuf__ bfloat16_t* input, __ubuf__ uint8_t* packed,
+                                                 uint32_t rows, uint32_t n_tile) {
+    constexpr uint32_t cols = layout::BLOCK_N;
+    constexpr uint32_t row_bytes = layout::combine_mxfp8_row_bytes(kHidden);
+    static_assert(kHidden % cols == 0 && kHidden / layout::kCombineMxGroup % kDataBlockBytes == 0);
+    for (uint32_t r = 0; r < rows; ++r) {
+        auto row = packed + r * row_bytes;
+        // Only four halfword stores for these eight scales. The next tile owns the adjacent bytes.
+        quantize_combine_channels<cols, false>(input + r * cols, row + n_tile * cols, row + kHidden,
+                                               n_tile * (cols / (2 * layout::kCombineMxGroup)));
     }
 }
 

@@ -245,6 +245,7 @@ static void fp8_fp4_mega_moe(
 
 static void register_apis(py::module_& m) {
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
+    m.def("_mega_moe_tile_combine_shape", &layout::tile_combine_shape, py::arg("tokens"), py::arg("hidden"));
     m.def("_mega_moe_ll_first_gmm2_lookahead", &deep_gemm::ll_first_gmm2_lookahead, py::arg("num_tokens"));
     m.def("_mega_moe_ll_mxfp8_send_stagger", &deep_gemm::ll_mxfp8_send_stagger,
           py::arg("num_tokens"), py::arg("num_ranks"), py::arg("combine_mode"));
