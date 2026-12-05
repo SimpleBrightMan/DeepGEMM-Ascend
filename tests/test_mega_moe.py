@@ -340,6 +340,7 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None, sample_csv=Non
     dist.all_gather(rank_stats, local_stats, group=buffer.group)
     rank_stats = torch.stack(rank_stats).cpu()
     fused_us, baseline_us = rank_stats[:, :2].amax(dim=0).tolist()
+    rank_range_us = fused_us - rank_stats[:, 0].min().item()
     averages = rank_stats.mean(dim=0).tolist()
     # Latency is the slowest rank; throughput uses mean work/bytes per rank over that time
     speedup = f'{baseline_us / fused_us:.3f}x' if baseline_us else 'N/A'
@@ -348,7 +349,8 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None, sample_csv=Non
     rms_perf = f' | ON {on_us:.2f} us | ON/OFF {100 * (on_us / fused_us - 1):+.2f}%' if case.rms_weight is not None else ''
     return (f'{rms_prefix}{fused_us:8.2f} us | speedup {speedup:>6} | {averages[2] / fused_us / 1e6:5.1f} TFLOPS/rank | '
             f'HBM {averages[3] / fused_us / 1e3:6.1f} GB/s/rank | '
-            f'Comm {averages[4] / fused_us / 1e3:5.1f} GB/s/rank{rms_perf}')
+            f'Comm {averages[4] / fused_us / 1e3:5.1f} GB/s/rank{rms_perf} | '
+            f'rank mean={averages[0]:.3f} us range={rank_range_us:.3f} us')
 
 
 def test(local_rank, args):
@@ -416,8 +418,9 @@ def test(local_rank, args):
                         check_rms_api(case)
                     check_correctness(case, args.num_correctness_tests, low_latency=args.low_latency)
                 if not args.skip_prof:
+                    suffix = f'_{args.output_tag}' if args.output_tag else ''
                     sample_csv = (args.samples_dir / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}' /
-                                  f'rank{rank:04d}_msprof.csv') if args.samples_dir else None
+                                  f'rank{rank:04d}_msprof{suffix}.csv') if args.samples_dir else None
                     dist_print(benchmark(case, args.skip_baseline_timing, low_latency=args.low_latency,
                                          sample_csv=sample_csv), once_in_node=True)
                 else:
@@ -432,7 +435,7 @@ def test(local_rank, args):
                     run_timed()
                     # The copy waits for the kernel on this worker's current stream.
                     trace_dir = args.timer_dir / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}'
-                    count = export_trace(timer.cpu().numpy(), trace_dir, rank=rank)
+                    count = export_trace(timer.cpu().numpy(), trace_dir, rank=rank, file_tag=args.output_tag)
                     print(f'rank {rank}: {count} timer events in {trace_dir}', flush=True)
                     dist.barrier(group)
         finally:
@@ -473,11 +476,14 @@ if __name__ == '__main__':
     parser.add_argument('--skip-correctness', action='store_true')
     parser.add_argument('--skip-prof', action='store_true')
     parser.add_argument('--samples-dir', type=Path, help='write one msprof kernel duration per measured launch and rank')
+    parser.add_argument('--output-tag', default='', help='append a node/run label to sample and timer filenames')
     parser.add_argument('--timer-dir', type=Path,
                         help='warm up 10 timer-on forwards per case, then export the 11th to rank-local CSV and JSON')
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
     args = parser.parse_args()
+    if args.output_tag and not all(c.isalnum() or c in '-_' for c in args.output_tag):
+        parser.error('--output-tag accepts letters, digits, underscores and hyphens')
     args.low_latency = None if args.low_latency == 'auto' else args.low_latency == '1'
     if args.rms_norm and args.rms_eps is None:
         parser.error('--rms-eps is required when --rms-norm=1')

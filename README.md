@@ -174,6 +174,27 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 | 384 | 7168 | 3072 | 4096 | 4600.7 | 823.4 | 531.3 | 100.6 |
 | 384 | 7168 | 3072 | 16384 | 17904.2 | 846.3 | 269.3 | 103.3 |
 
+#### 共享盘和 `deepep_test` 容器的 EP64 对照
+
+在 `141.61.54.180` 宿主机上进入共享 checkout。默认依次测 BF16 和优化 MXFP8，使用 Flash 配置、balanced 路由、BS64 和 BS1024。
+
+```bash
+cd /mnt/share/t00953803/DeepGEMM-Ascend
+bash scripts/run_ep64_fp8_combine.sh
+# 另采每个 rank 的 Timer v5 流水
+ENABLE_TIMER=1 bash scripts/run_ep64_fp8_combine.sh
+```
+
+启动器在 node0 容器内编译一次共享的 `_C`，然后通过 SSH 和 `docker exec` 在 8 个容器内各启动 8 个进程。构建和 worker 使用 HTTP/HTTPS 代理 `http://141.1.171.5:55667`。容器内 JIT 缓存和 GCC 12 兼容头分别位于 `/tmp/dg_jit_cache_ep64` 和 `/tmp/dg_stdlib_shim`。可用 `PROFILE_SYNC=1 ENABLE_TIMER=1` 采带向量完成等待的诊断流水。
+
+共享盘 `ep64_logs/<时间戳>/` 保存各节点的日志、逐 rank 样本和可选的 trace。汇总先对每个 rank 的 30 次无打点 kernel 求均值，再列出 64 个 rank 均值的平均值和极差（最大减最小）。每个 rank 的 trace JSON 按物理 AI Core 分组，前三行依次是 AIC、AIV0 和 AIV1，下面是本核实际出现的 combine 细分轨道。
+
+已有的 Timer v5 周期 CSV 可以在 CPU 上重新导出为该布局。传入原始 CSV 和输出目录即可。
+
+```bash
+python3 deep_gemm/mega/timer.py /path/to/rank0000_timer.csv --out-dir /tmp/grouped-traces
+```
+
 #### 在主节点一键测真实 EP64 MegaMoE
 
 在第一台机器 `141.61.54.180` 上启动。其余七台按脚本中的 IP 顺序分配节点 rank。

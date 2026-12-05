@@ -122,61 +122,97 @@ def decode(raw, rank=0):
     return events
 
 
-def export_trace(raw, directory, rank=0):
+def export_trace(raw, directory, rank=0, file_tag=''):
     """Write a lossless cycle CSV and compact Chrome/Perfetto JSON for one rank."""
     events = decode(raw, rank)
-    origin = min(event[-2] for event in events)
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
-    stem = f'rank{rank:04d}_timer'
+    stem = f'rank{rank:04d}_timer' + (f'_{file_tag}' if file_tag else '')
     with (directory / f'{stem}.csv').open('w', encoding='utf-8', newline='') as out:
         writer = csv.writer(out)
         writer.writerow(('rank', 'core', 'lane', 'family', 'local_index', 'start_cycle', 'end_cycle', 'category'))
         for event in events:
             writer.writerow((*event, category(event[3])))
 
-    with (directory / f'{stem}.json').open('w', encoding='utf-8') as out:
+    write_trace_json(events, directory / f'{stem}.json', rank)
+    return len(events)
+
+
+def write_trace_json(events, path, rank):
+    """One viewer process per physical core, three main threads followed by optional detail tracks."""
+    origin = min(event[-2] for event in events)
+    cores = N_CORE_COUNT // len(LANES)
+    slots = 1 + max(slot for slot, _ in COMBINE_TRACKS.values())
+    stride = 1 + len(LANES) * slots
+
+    def track_ids(core, lane_index, slot=0):
+        pid = (1 + rank * cores + core) * stride
+        # Reserve the first three thread IDs for the three main lanes.
+        order = lane_index if slot == 0 else len(LANES) + lane_index * (slots - 1) + slot - 1
+        return pid, pid + 1 + order
+
+    with path.open('w', encoding='utf-8') as out:
         # Stream JSON records: don't keep a second full list of Python event objects.
         out.write('{"traceEvents":[')
-        for lane in range(N_CORE_COUNT):
-            core, lane_idx = divmod(lane, len(LANES))
-            json.dump(dict(ph='M', name='thread_name', pid=rank, tid=lane,
-                           args={'name': f'{LANES[lane_idx]} {core:02d}'}), out, separators=(',', ':'))
+        def metadata(kind, pid, tid, **args):
+            json.dump(dict(ph='M', name=kind, pid=pid, tid=tid, args=args), out, separators=(',', ':'))
             out.write(',')
-        tracks = sorted({(core * len(LANES) + LANES.index(lane), *COMBINE_TRACKS[family])
-                         for _, core, lane, family, *_ in events if family in COMBINE_TRACKS})
-        for lane, slot, label in tracks:
-            core, lane_index = divmod(lane, len(LANES))
-            json.dump(dict(ph='M', name='thread_name', pid=rank, tid=lane + slot * N_CORE_COUNT,
-                           args={'name': f'{LANES[lane_index]} {core:02d} · {label}'}), out, separators=(',', ':'))
-            out.write(',')
+
+        tracks = {(core, lane_index, 0, lane) for core in range(cores) for lane_index, lane in enumerate(LANES)}
+        for _, core, lane, family, *_ in events:
+            if family in COMBINE_TRACKS:
+                slot, label = COMBINE_TRACKS[family]
+                tracks.add((core, LANES.index(lane), slot, f'Detail · {lane} · {slot:02d} {label}'))
+        for core in range(cores):
+            pid, _ = track_ids(core, 0)
+            metadata('process_name', pid, 0, name=f'Rank {rank:04d} · AI Core {core:02d}')
+            metadata('process_sort_index', pid, 0, sort_index=rank * cores + core)
+        for core, lane_index, slot, label in sorted(tracks, key=lambda t: track_ids(*t[:3])):
+            pid, tid = track_ids(core, lane_index, slot)
+            metadata('thread_name', pid, tid, name=label)
+            metadata('thread_sort_index', pid, tid, sort_index=tid - pid - 1)
         for i, (_, core, lane, family, index, start, end) in enumerate(events):
             if i:
                 out.write(',')
             name = family if index < 0 else f'{family}_{index}'
             track = COMBINE_TRACKS.get(family, (0, ''))[0]
-            json.dump(dict(ph='X', name=name, cat=category(family), pid=rank,
-                           tid=core * len(LANES) + LANES.index(lane) + track * N_CORE_COUNT,
+            pid, tid = track_ids(core, LANES.index(lane), track)
+            json.dump(dict(ph='X', name=name, cat=category(family), pid=pid, tid=tid,
                            args=dict(event_family=family, lane_iteration=index) if track else {},
                            ts=(start - origin) / CYCLES_PER_US,
                            dur=(end - start) / CYCLES_PER_US), out, separators=(',', ':'))
         out.write('],"metadata":')
         json.dump(dict(timer_protocol=TIMER_PROTOCOL_VERSION, cycles_per_us=CYCLES_PER_US,
-                       origin_cycle=origin, clock='rank-relative; not synchronized across ranks',
+                       rank=rank, origin_cycle=origin, clock='rank-relative; not synchronized across ranks',
                        issue='Scalar command issue, not hardware completion',
                        vector_completion='Diagnostic PIPE_V -> PIPE_S wait after draining dependencies; serializes overlap',
                        index='sequence within this lane and event family, not a global tile ID'),
                   out, separators=(',', ':'))
         out.write('}\n')
+
+
+def regroup_csv(path, out_dir):
+    events = []
+    with path.open(encoding='utf-8-sig', newline='') as stream:
+        for row in csv.DictReader(stream):
+            events.append((int(row['rank']), int(row['core']), row['lane'], row['family'],
+                           int(row['local_index']), int(row['start_cycle']), int(row['end_cycle'])))
+    if not events or len({event[0] for event in events}) != 1:
+        raise ValueError('Expected a nonempty, single-rank timer CSV')
+    out_dir.mkdir(parents=True, exist_ok=True)
+    write_trace_json(events, out_dir / path.with_suffix('.json').name, events[0][0])
     return len(events)
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Decode a little-endian int64 timer buffer without an NPU')
-    parser.add_argument('raw', type=Path, help='raw snapshot, e.g. timer.cpu().numpy().tofile(path)')
+    parser = argparse.ArgumentParser(description='Export a core-grouped trace from a timer v5 buffer or its cycle CSV')
+    parser.add_argument('raw', type=Path, help='little-endian int64 snapshot or rank timer .csv')
     parser.add_argument('--out-dir', required=True, type=Path)
     parser.add_argument('--rank', default=0, type=int)
     args = parser.parse_args()
+    if args.raw.suffix.lower() == '.csv':
+        print(f'{regroup_csv(args.raw, args.out_dir)} events written to {args.out_dir}')
+        return
     if args.raw.stat().st_size != TOTAL_BUFFER_SIZE * 8:
         parser.error(f'expected exactly {TOTAL_BUFFER_SIZE * 8} bytes for protocol v{TIMER_PROTOCOL_VERSION}')
     raw = array('q')

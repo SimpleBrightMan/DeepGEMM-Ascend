@@ -65,15 +65,36 @@ class TimerTests(unittest.TestCase):
         raw.event(0, 'AIC_SHARED_GMM1_ISSUE', 1500, 2000)
         raw.event(1, 'AIV_GMM1_PROLOGUE_ISSUE', 2000, 3200)
         raw.event(2, 'AIV_SHARED_GMM2_WAIT', 4500, 5000)
+        raw.event(1, 'AIV_COMBINE_RECV_ISSUE', 3500, 3700)
+        raw.event(5, 'AIV_COMBINE_PUSH_ISSUE', 4000, 4200)
         with TemporaryDirectory() as directory:
-            self.assertEqual(timer.export_trace(raw, directory, 12), 99)
-            stem = Path(directory) / 'rank0012_timer'
-            result = json.loads(stem.with_suffix('.json').read_text())
+            self.assertEqual(timer.export_trace(raw, directory, 12, 'node1_example'), 101)
+            stem = Path(directory) / 'rank0012_timer_node1_example'
+            result = json.loads(stem.with_suffix('.json').read_text(encoding='utf-8'))
             self.assertEqual(result['metadata']['timer_protocol'], timer.TIMER_PROTOCOL_VERSION)
             by_name = {event['name']: event for event in result['traceEvents'] if event['ph'] == 'X'}
             wait = by_name['AIV_SHARED_GMM2_WAIT_0']
-            self.assertEqual((wait['cat'], wait['tid'], wait['ts'], wait['dur']), ('native_wait', 2, 3.5, .5))
+            self.assertEqual((wait['cat'], wait['ts'], wait['dur']), ('native_wait', 3.5, .5))
             self.assertEqual(by_name['AIC_SHARED_GMM1_ISSUE_0']['cat'], 'issue')
+            metadata = [e for e in result['traceEvents'] if e['ph'] == 'M']
+            cores = {e['pid']: e['args']['name'] for e in metadata if e['name'] == 'process_name'}
+            lanes = {(e['pid'], e['tid']): e['args']['name'] for e in metadata if e['name'] == 'thread_name'}
+            self.assertEqual(len(cores), 32)
+            for name, core, lane in [
+                ('AIC_SHARED_GMM1_ISSUE_0', 0, 'AIC'), ('AIV_GMM1_PROLOGUE_ISSUE_0', 0, 'AIV0'),
+                ('AIV_SHARED_GMM2_WAIT_0', 0, 'AIV1'), ('AIV_COMBINE_RECV_ISSUE_0', 0, 'Detail · AIV0'),
+                ('AIV_COMBINE_PUSH_ISSUE_0', 1, 'Detail · AIV1'),
+            ]:
+                event = by_name[name]
+                self.assertEqual(cores[event['pid']], f'Rank 0012 · AI Core {core:02d}')
+                self.assertTrue(lanes[event['pid'], event['tid']].startswith(lane))
+            for pid in cores:
+                ordered = sorted((e['args']['sort_index'], lanes[pid, e['tid']])
+                                 for e in metadata if e['pid'] == pid and e['name'] == 'thread_sort_index')
+                self.assertEqual([label for _, label in ordered[:3]], list(timer.LANES))
+            dest = Path(directory) / 'regrouped'
+            self.assertEqual(timer.regroup_csv(stem.with_suffix('.csv'), dest), 101)
+            self.assertEqual(json.loads((dest / stem.with_suffix('.json').name).read_text(encoding='utf-8')), result)
             with stem.with_suffix('.csv').open(newline='') as stream:
                 rows = list(csv.DictReader(stream))
             self.assertIn(('AIV0', '2000', '3200'),
