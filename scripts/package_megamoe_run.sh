@@ -4,8 +4,8 @@ set -euo pipefail
 repo=$1
 revision=$2
 python=$3
+cache=${4:-"$repo/.megamoe-runs/code"}
 cd "$repo"
-cache="$repo/.megamoe-runs/code"
 mkdir -p "$cache"
 exec 9>"$cache/prepare.lock"
 flock 9

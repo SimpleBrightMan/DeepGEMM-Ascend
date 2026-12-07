@@ -22,19 +22,13 @@ public:
     __aicore__ PipelineTimer(__gm__ int64_t* data, uint32_t lane, bool vector_completion = false)
         : data_(data), lane_(lane), vector_completion_(vector_completion) {}
     __aicore__ bool vector_completion() const { return vector_completion_; }
-    __aicore__ void begin_combine_block(uint32_t block, int64_t ready_cycle) {
+    __aicore__ uint32_t begin_at(DynamicTimingType type, int64_t cycle) {
         if (data_ == nullptr or lane_ >= N_CORE_COUNT)
-            return;
-        counts_[AIV_COMBINE_BLOCK] = block + 1;
-        if (block >= MAX_DYNAMIC_ITER)
-            return;
-        const uint32_t slot = FIXED_TIMING_COUNT + AIV_COMBINE_BLOCK * MAX_DYNAMIC_ITER + block;
-        const auto pair = data_ + lane_ * COUNTERS_PER_CORE + 2 * slot;
-        asc_store_dev(pair, ready_cycle);
-        if (ready_cycle == 0) {
-            // Keep the same pool block ID on all cores, including after short expert tails.
-            asc_store_dev(pair + 1, int64_t{0});
-        }
+            return MAX_DYNAMIC_ITER;
+        const uint32_t index = counts_[type]++;
+        if (index < MAX_DYNAMIC_ITER)
+            asc_store_dev(data_ + lane_ * COUNTERS_PER_CORE + 2 * (FIXED_TIMING_COUNT + type * MAX_DYNAMIC_ITER + index), cycle);
+        return index;
     }
     __aicore__ void start(FixedTiming type) {
         if (data_ != nullptr and lane_ < N_CORE_COUNT and static_cast<uint32_t>(type) < FIXED_TIMING_COUNT)
@@ -56,6 +50,15 @@ public:
         if (data_ != nullptr and lane_ < N_CORE_COUNT and static_cast<uint32_t>(type) < DYNAMIC_TYPE_COUNT_ENUM and index < MAX_DYNAMIC_ITER)
             write(FIXED_TIMING_COUNT + type * MAX_DYNAMIC_ITER + index, true);
     }
+    __aicore__ void annotate(DynamicTimingType type, uint32_t index, uint32_t routed_tile, uint32_t rows = 1) {
+        // Keep these offsets in the same order as TAG_FAMILIES in timer.py.
+        const int family = type == AIV_DISPATCH_WAIT ? 0 : type == AIV_DISPATCH_ISSUE ? 1 :
+            type == AIV_DISPATCH_SYNC ? 2 : type == AIC_GMM1_ISSUE ? 3 :
+            type == AIV_COMBINE_BLOCK ? 4 : type == AIV_COMBINE_PACK_BLOCK ? 5 : -1;
+        if (data_ != nullptr and lane_ < N_CORE_COUNT and index < MAX_TAGGED_ITER and family >= 0)
+            asc_store_dev(data_ + N_TIMING_COUNT_END + lane_ * TAGS_PER_CORE + family * MAX_TAGGED_ITER + index,
+                          (static_cast<int64_t>(routed_tile) + 1) * 2 + (rows - 1));
+    }
     __aicore__ void flush() {
         if (data_ == nullptr or lane_ >= N_CORE_COUNT)
             return;
@@ -74,8 +77,10 @@ public:
     __aicore__ constexpr bool vector_completion() const { return false; }
     __aicore__ void start(FixedTiming) {}
     __aicore__ void end(FixedTiming) {}
+    __aicore__ uint32_t begin_at(DynamicTimingType, int64_t) { return 0; }
     __aicore__ uint32_t begin(DynamicTimingType) { return 0; }
     __aicore__ void finish(DynamicTimingType, uint32_t) {}
+    __aicore__ void annotate(DynamicTimingType, uint32_t, uint32_t, uint32_t = 1) {}
     __aicore__ void flush() {}
 };
 

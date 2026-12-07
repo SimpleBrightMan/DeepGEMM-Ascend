@@ -20,7 +20,7 @@ on_node() {
     shift
     printf -v inner '%q ' env "REPO_DIR=$repo" "PY_BIN=$python" "CANN_ENV=$cann" \
         "BS_LIST=${batches[*]}" "ENABLE_TIMER=$timer" "SKIP_BUILD=$skip" "BASE_PORT=$port" \
-        "ROUTING=${ROUTING:-balanced}" "PROFILE_SYNC=${PROFILE_SYNC:-0}" bash "$self" "$@"
+        "COMBINE_POLICY=${COMBINE_POLICY:-auto}" "CLOCK_ALIGN=${CLOCK_ALIGN:-1}" "ROUTING=${ROUTING:-balanced}" "PROFILE_SYNC=${PROFILE_SYNC:-0}" bash "$self" "$@"
     if [[ $runtime == host ]]; then printf -v cmd 'bash -lc %q' "$inner"
     else printf -v cmd 'docker exec %q bash -lc %q' "$container" "$inner"; fi
     ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=no "${hosts[node]}" "$cmd"
@@ -56,7 +56,7 @@ prepare() {
     fi
     local ext
     ext=$("$python" -c 'from pathlib import Path; import deep_gemm; p=Path(deep_gemm._C.__file__).resolve(); assert p.parent==Path.cwd()/"deep_gemm",p; print(p)')
-    if ! LC_ALL=C grep -aFqs DG_LL_COMBINE_STAGED_QUANT "$ext" || LC_ALL=C grep -aFqs DG_LL_COMBINE_SEND_REPLAY "$ext"; then
+    if ! "$python" -c 'import deep_gemm; assert hasattr(deep_gemm._C.SymmBuffer, "prepare_combine_urma")' || ! LC_ALL=C grep -aFqs DG_LL_COMBINE_STAGED_QUANT "$ext" || LC_ALL=C grep -aFqs DG_LL_COMBINE_SEND_REPLAY "$ext"; then
         echo "Use SKIP_BUILD=0 to build PR #1's native extension in $repo" >&2
         return 1
     fi
@@ -103,9 +103,14 @@ import torch.distributed as dist
 import deep_gemm
 from test_mega_moe import MegaMoECase, benchmark, init_dist, sync_before_forward
 from deep_gemm.mega.timer import allocate_timer, export_trace
+from deep_gemm.mega.clock_align import ClockAlign
+from deep_gemm.mega.pod_union_policy import select_pod_union_flash_policy
 
 
-def check_pair(case):
+def check_pair(case, urma_rows, ranks_per_host):
+    # Match WQEs on the sender to routes selected at all source ranks. EP8 local CTP
+    # uses one endpoint per rank; the EP64 launch uses one host ID per eight ranks.
+
     # In PR #1's H5120/shared1 layout, combine_input ends at shared_l2_acts.data.
     # Each BF16 slot row is 10240 bytes, a multiple of the 512-byte GM alignment.
     buf = case.buffer
@@ -116,76 +121,117 @@ def check_pair(case):
     assert h == 5120 and buf.num_shared_experts == 1 and 0 <= start < end <= buf.buffer.numel() and start % 512 == 0
     rows = buf.buffer.narrow(0, start, k * cap * row_bytes).view(torch.uint8).reshape(k, cap, row_bytes)
     valid = case.topk_idx.cpu() >= 0
-    snapshots = []
-    for flag, poison in [('0', 0x55), ('1', 0xaa)]:
+    group, rank, world = buf.group, buf.group.rank(), buf.group.size()
+    owner = case.topk_idx.cpu()[valid] // (buf.num_experts // world)
+    remote = owner[owner // ranks_per_host != rank // ranks_per_host]
+    expected = torch.bincount(remote, minlength=world).to(case.y.device)
+    dist.all_reduce(expected, group=group)
+    expected = expected[rank].item()
+    modes = [('0', False), ('1', False)]
+    if urma_rows is not None:
+        modes += [('0', True), ('1', True)]
+    reference = None
+    for index, (flag, via_urma) in enumerate(modes):
+        poison = (0x55, 0xaa, 0x33, 0xcc)[index]
         torch.npu.synchronize()
         dist.barrier(buf.group)
         rows.fill_(poison)
+        if via_urma:
+            urma_rows.fill_(-1)
         y = torch.full_like(case.y, float('nan'))
         torch.npu.synchronize()
         dist.barrier(buf.group)
         with patch.dict(os.environ, DG_LL_COMBINE_STAGED_QUANT=flag):
-            case.run_fused(out=y, low_latency=True)
+            case.run_fused(out=y, low_latency=True, combine_urma=via_urma)
         torch.npu.synchronize()
         dist.barrier(buf.group)
-        wire = rows.cpu()[:, :y.size(0), :h+h//32].transpose(0, 1)[valid]
-        snapshots.append((wire, y.cpu()))
-    (a, x), (b, y) = snapshots
-    counts = torch.tensor([(a[:, :h] != b[:, :h]).sum().item(), (a[:, h:] != b[:, h:]).sum().item(),
-                           (x.view(torch.int16) != y.view(torch.int16)).sum().item(),
-                           (~x.isfinite()).sum().item(), (~y.isfinite()).sum().item()], dtype=torch.int64, device=case.y.device)
-    dist.all_reduce(counts, group=buf.group)
-    if counts.any().item():
-        raise RuntimeError(f'BS{y.size(0)} grouped/staged global mismatch [data, scales, output, grouped_nonfinite, staged_nonfinite]={counts.tolist()}')
-    if buf.group.rank() == 0:
-        print(f'BS{y.size(0)} grouped/staged data, scales and final output match on all 64 ranks', flush=True)
+        received = rows.cpu()[:, :y.size(0)]
+        wire_bytes = h + h // 32
+        wire = received[:, :, :wire_bytes].transpose(0, 1)[valid]
+        overwritten_tail = (received[:, :, wire_bytes:] != poison).sum().item()
+        y = y.cpu()
+        if reference is None:
+            reference = (wire, y)
+        a, x = reference
+        bad_counter = 0
+        actual = 0
+        if via_urma:
+            per_core = urma_rows.cpu()
+            actual = int(per_core.sum())
+            bad_counter = int(actual != expected or (per_core < 0).any())
+        counts = torch.tensor([(a[:, :h] != wire[:, :h]).sum().item(), (a[:, h:] != wire[:, h:]).sum().item(),
+                               (x.view(torch.int16) != y.view(torch.int16)).sum().item(),
+                               (~y.isfinite()).sum().item(), overwritten_tail, bad_counter, actual],
+                              dtype=torch.int64, device=case.y.device)
+        dist.all_reduce(counts, group=group)
+        if counts[:-1].any().item():
+            raise RuntimeError(f'BS{y.size(0)} staged={flag} urma={via_urma} global '
+                               f'[data, scales, output, nonfinite, overwritten_tail_bytes, bad_WQE_ranks, WRITEs]={counts.tolist()}')
+        if rank == 0:
+            print(f'BS{y.size(0)} staged={flag} urma={via_urma} matches grouped MTE on {world} ranks; URMA WRITEs={counts[-1].item()}', flush=True)
 
 
 def test(local_rank, directory, timed, routing, batches):
     rank, world, group = init_dist(local_rank, 8)
     assert world == 64
-    cap = max(batches)
-    base = deep_gemm.SymmBuffer(group, 384, cap, 6, 5120, 2304, num_shared_experts=1)
-    case = MegaMoECase(group, 5120, 2304, 384, 6, cap, 1, activation_clamp=10, with_baseline=False, base=base, routing=routing)
-    timer = allocate_timer(base.buffer.device) if timed else None
+    rank_hosts = [r // 8 for r in range(world)]
     grouped = os.environ['DG_LL_COMBINE_STAGED_QUANT'] == '0'
-    try:
-        for idx, bs in enumerate(batches, 1):
-            case.buffer.destroy()
-            case.buffer = deep_gemm.SymmBuffer(group, 384, bs, 6, 5120, 2304, num_shared_experts=1, base=base)
+    align = ClockAlign(group, 200000) if int(os.getenv('CLOCK_ALIGN', '1')) else None
+    for idx, bs in enumerate(batches, 1):
+        policy = select_pod_union_flash_policy(bs, ep=world, local_ranks=8, hidden=5120, intermediate_hidden=2304,
+                                              experts=384, topk=6, shared=1, low_latency=True,
+                                              force_mte=os.getenv('COMBINE_POLICY', 'auto') == 'mte')
+        if rank == 0:
+            print(f'BS{bs} combine backend={policy.backend}', flush=True)
+        base = deep_gemm.SymmBuffer(group, 384, bs, 6, 5120, 2304, num_shared_experts=1, union_sync=policy.union_sync,
+                                    union_port_ids=rank_hosts if policy.union_sync else None)
+        urma_rows = base.prepare_combine_urma(rank_hosts) if policy.combine_urma else None
+        case = MegaMoECase(group, 5120, 2304, 384, 6, bs, 1, activation_clamp=10, with_baseline=False, base=base, routing=routing)
+        try:
+            case.combine_urma = policy.combine_urma
             case.create_inputs(bs)
+            timer = allocate_timer(case.y.device) if timed else None
             if local_rank == 0:
                 deep_gemm._C.set_dry_run(True)
                 try:
                     for flag in (('0', '1') if grouped else ('1',)):
                         with patch.dict(os.environ, DG_LL_COMBINE_STAGED_QUANT=flag):
                             case.run_fused(low_latency=True)
+                            if grouped and policy.combine_urma:
+                                case.run_fused(low_latency=True, combine_urma=False)
                     if timed:
                         case.run_fused(low_latency=True, timer=timer)
                 finally:
                     deep_gemm._C.set_dry_run(False)
             dist.barrier(group)
             if grouped:
-                check_pair(case)
+                check_pair(case, urma_rows, 8)
+            case.clock_align = align
             path = directory / f'case{idx:03d}_bs{bs}_shared1'
             path.mkdir(exist_ok=True)
             stats = benchmark(case, skip_baseline_timing=True, low_latency=True, sample_csv=path/f'rank{rank:04d}_msprof.csv')
             if local_rank == 0:
-                print(f'BS{bs} {stats}', flush=True)
+                # The upstream HBM/Comm estimates assume a BF16 return row.
+                print(f"BS{bs} {stats.partition(' | HBM ')[0]}", flush=True)
             if timed:
                 sync_before_forward(group)
                 for _ in range(10):
                     case.run_fused(low_latency=True, timer=timer)
                 timer.zero_()
                 sync_before_forward(group)
-                case.run_fused(low_latency=True, timer=timer)
-                export_trace(timer.cpu().numpy(), path, rank=rank)
+                alignment = None
+                if align:
+                    with align.launch('quant trace') as (alignment, before):
+                        case.run_fused(low_latency=True, timer=timer, before_launch=before)
+                else:
+                    case.run_fused(low_latency=True, timer=timer)
+                export_trace(timer.cpu().numpy(), path, rank=rank, clock_alignment=alignment, grouped=True)
             torch.npu.synchronize()
             dist.barrier(group)
-    finally:
-        case.destroy()
-        base.destroy()
-        dist.destroy_process_group()
+        finally:
+            case.destroy()
+            base.destroy()
+    dist.destroy_process_group()
 
 
 if __name__ == '__main__':
@@ -198,6 +244,8 @@ report() {
     environment
     "$python" - "$@" <<'PY'
 import csv
+import os
+import re
 import sys
 from pathlib import Path
 from statistics import median, quantiles
@@ -214,7 +262,8 @@ def percentiles(values):
 
 for mode in ('grouped', 'staged'):
     path = run / mode
-    args = SimpleNamespace(hosts=range(8), num_processes=8, num_tokens=batches, timer=False)
+    args = SimpleNamespace(hosts=range(8), num_processes=8, num_tokens=batches, timer=False, low_latency=1, measure_timer=False,
+                           routing=os.getenv("ROUTING", "balanced"), clock_align=int(os.getenv("CLOCK_ALIGN", "1")))
     verify(args, path)
     with (path/'rank_max_percentiles.csv').open() as f:
         for row in csv.DictReader(f):
@@ -233,9 +282,10 @@ for mode in ('grouped', 'staged'):
                             continue
                         key = int(row['rank']), int(row['core'])
                         start, end = int(row['start_cycle']), int(row['end_cycle'])
-                        if row['family'] == 'AIV_COMBINE_BLOCK':
+                        if row['family'] in ('AIV_COMBINE_BLOCK', 'AIV_COMBINE_PACK_BLOCK'):
                             total[key] = total.get(key, 0) + end - start
-                            blocks.append((key, int(row['local_index']), start, end))
+                            if row['pool_m_block']:
+                                blocks.append((key, (int(row['pool_m_block']), int(row['local_index'])), start, end))
                         elif row['family'] in ('AIV_DISPATCH_ISSUE', 'AIV_SWIGLU_ISSUE', 'AIV_SHARED_SWIGLU_ISSUE'):
                             last_other[key] = max(last_other.get(key, 0), end)
                 for key, block, start, end in blocks:
@@ -245,6 +295,23 @@ for mode in ('grouped', 'staged'):
                 raise ValueError(f'BS{bs} has no AIV1 combine blocks in {mode}')
             results[mode, bs].extend(percentiles(t / 1000 for t in total.values()))
             tails[mode, bs] = tail
+node0_log, = (run / 'grouped').glob('node0_*.log')
+log = node0_log.read_text()
+backends = dict(re.findall(r'^BS(\d+) combine backend=(mte|v0|v5)$', log, re.M))
+checks = re.findall(r'^BS(\d+) staged=(\d) urma=(True|False) matches grouped MTE on 64 ranks; URMA WRITEs=(\d+)$',
+                    log, re.M)
+for bs in batches:
+    rows = {(s, u): int(n) for size, s, u, n in checks if int(size) == bs}
+    if not all(rows.get((s, 'False')) == 0 for s in ('0', '1')):
+        raise ValueError(f'Incomplete MTE validation log for BS{bs}')
+    if backends[str(bs)] != 'mte':
+        a, b = (rows.get((s, 'True')) for s in ('0', '1'))
+        if a is None or a != b or a <= 0:
+            raise ValueError(f'Incomplete URMA validation log for BS{bs}: {rows}')
+        print(f'BS{bs} {backends[str(bs)]}: MTE/URMA data, scales and final output matched; '
+              f'{a} WRITEs, {a * 5280} payload bytes per URMA launch (64 ranks).')
+    else:
+        print(f'BS{bs}: grouped/staged MTE data, scales and final output matched.')
 print('All times in us. Kernel percentiles use the slowest of 64 ranks per iteration (30 launches).')
 print('BS    metric                         grouped      staged       delta')
 for bs in batches:
@@ -254,7 +321,7 @@ for bs in batches:
         if common:
             for mode in ('grouped', 'staged'):
                 results[mode, bs].extend(percentiles(tails[mode, bs][key] for key in common))
-    labels = ('kernel P50', 'kernel P95', 'AIV1 block sum/core P50', 'AIV1 block sum/core P95', 'AIV1 tail block P50', 'AIV1 tail block P95')
+    labels = ('kernel P50', 'kernel P95', 'AIV1 local sum/core P50', 'AIV1 local sum/core P95', 'AIV1 local tail P50', 'AIV1 local tail P95')
     for metric, old, new in zip(labels, results['grouped', bs], results['staged', bs]):
         print(f'{bs:4}  {metric:27} {old:9.2f}   {new:9.2f}   {new-old:+9.2f}')
 PY
@@ -280,6 +347,7 @@ esac
 [[ $skip =~ ^[01]$ && $timer =~ ^[01]$ && $port =~ ^[1-9][0-9]{0,4}$ && $port -lt 65535 &&
    ( $runtime == container || $runtime == host ) && ${#batches[@]} -gt 0 ]] || { echo 'Invalid EP64 settings' >&2; exit 2; }
 for bs in "${batches[@]}"; do [[ $bs =~ ^[1-9][0-9]{0,3}$ && $bs -le 4096 ]] || { echo "Invalid BS: $bs" >&2; exit 2; }; done
+[[ ${COMBINE_POLICY:-auto} =~ ^(auto|mte)$ && ${CLOCK_ALIGN:-1} =~ ^[01]$ ]] || { echo 'Invalid COMBINE_POLICY or CLOCK_ALIGN' >&2; exit 2; }
 logs=${LOG_DIR:-$repo/ep64_logs}
 mkdir -p "$logs"
 ts=$(date +%Y%m%d_%H%M%S_%N)

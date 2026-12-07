@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -399,6 +400,8 @@ def bench_msprof(
             prof_path = Path(prof.prof_if.prof_path)
             if backend == 'fast':
                 profiles = _parse_ffts_profile(prof_path, sample_csv, kernel_names, num_tests)
+                if sample_csv is not None:
+                    _archive_msprof_json(prof_path, sample_csv.with_suffix(''))
             else:
                 profiles = _parse_kernel_details_csv(prof_path)
 
@@ -408,6 +411,22 @@ def bench_msprof(
         os.environ['ASCEND_WORK_PATH'] = old_work_path
 
     return _select_profiles(profiles, kernel_names, return_all_kernels)
+
+
+def _archive_msprof_json(prof_path: Path, destination: Path):
+    projects = [path for path in prof_path.rglob('PROF_*') if path.is_dir()]
+    if len(projects) != 1:
+        raise RuntimeError(f'Expected one CANN profiling project under {prof_path}, found {projects}')
+    project = projects[0]
+    subprocess.run(['msprof', '--export=on', '--type=text', f'--output={project}'], check=True)
+    exported = project / 'mindstudio_profiler_output'
+    traces = sorted(exported.rglob('*.json'))
+    if not any(path.name.startswith('msprof_') and path.stat().st_size > 2 for path in traces):
+        raise RuntimeError(f'msprof did not export a timeline under {exported}')
+    for path in traces:
+        target = destination / path.relative_to(exported)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, target)
 
 
 def _parse_ffts_profile(prof_path: Path, sample_csv=None, kernel_query=None, num_tests=None) -> dict[str, KernelProfile]:
