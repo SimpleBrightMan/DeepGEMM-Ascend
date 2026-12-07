@@ -199,6 +199,10 @@ Mixed M-block 的路由会进入 V5 内的固定 M-block 分段路径。
 
 ### LL MXFP8 Combine
 
+本实验分支在 node0 物理机运行 `bash run_ep64_fp8_combine.sh --pack-ab`。固定分段量化，依次测试每条 URMA WRITE 最多 1、2、3 行，使用连续三个端口。首次执行编译一次原生扩展，后续可指定 `SKIP_BUILD=1`。脚本按原 token 和 Top-K 序号验证紧凑区、末尾保护区及最终输出，在 `quant-ep64.txt` 记录每种 WRITE 的实际条数、P50/P95 和可选的本地准备耗时。原 `--quant-ab` 仍执行单发 grouped/staged 对照。
+
+融合入口通过 `DG_LL_COMBINE_PACK=1|2|3` 选择，默认 1。所有 rank 需使用相同设置。2/3 用于优化 MXFP8、H=5120、Top-6、注册容量不超过 4096、BF16 输出并关闭 RMSNorm 的 LL 场景。Dispatch 按专家预留连续回传行，复用路由记录中的空闲位传递行号。完整的 8 行组按组置换，不完整时按来源顺序排布。每核只合并当前 block/pass 内已就绪、目标 rank 相同且回传地址连续的行。跨机 WRITE 的源数据依次压入本核已消费的 GMM2 输出行；同机 MTE 逐行写入同一紧凑布局。Reduce 直接读取映射，按原 Top-K 累加。每核的逻辑回传行数仍由 `prepare_combine_urma` 返回。
+
 设置 `DG_MEGA_MOE_LL_COMBINE=mxfp8 DG_LL_FP8_COMBINE=1` 可在 MTE 和 URMA 上使用同一种 MXFP8 行格式。H=5120 的每个 routed 行含 5120 B E4M3 数据和 160 B E8M0 scale，共享专家仍为 BF16。`DG_LL_COMBINE_STAGED_QUANT=1` 启用分段量化，默认 0 使用 grouped。`DG_LL_COMBINE_GROUPED_QUANT=0` 可关闭分组量化和依赖它的 staged 路径。
 
 同机 MTE 直接把 UB 中的 packed 行写到接收槽。URMA 先将其写回原 GMM2 输出行的前部，再按原窗口批量提交 WRITE；源行复用和接收端就绪均遵循原有 CQ 回收边界。BS256 交错行只用于原有非 POD 的纯 MTE 特化。

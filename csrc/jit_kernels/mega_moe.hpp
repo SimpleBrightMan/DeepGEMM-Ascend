@@ -68,21 +68,30 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
         return value == "1";
     };
     const std::string_view wire_format(combine_format);
+    uint32_t pack_rows = 1;
     bool interleave_rows = false, grouped_quant = false, staged_quant = false;
     if (wire_format == "MxFp8" or wire_format == "MxFp8Optimized") {
         const bool optimize_send = read_switch("DG_LL_COMBINE_OPTIMIZED_SEND", true);
         grouped_quant = config.hidden % (4 * mega_moe::layout::kCombineMxGroup) == 0 and
                         read_switch("DG_LL_COMBINE_GROUPED_QUANT", optimize_send);
         if (wire_format == "MxFp8Optimized" and config.hidden == 5120) {
+            if (const auto setting = std::getenv("DG_LL_COMBINE_PACK")) {
+                const std::string_view value(setting);
+                DJ_HOST_ASSERT(value == "1" or value == "2" or value == "3", "DG_LL_COMBINE_PACK must be 1, 2 or 3");
+                pack_rows = value.front() - '0';
+                DJ_HOST_ASSERT(pack_rows == 1 or (config.num_topk == 6 and config.num_max_tokens_per_rank <= 4096 and
+                               args.y.scalar_type() == torch::kBFloat16 and args.rms_weight == nullptr),
+                               "Packed combine requires Top-6, capacity <= 4096, BF16 output and no RMSNorm");
+            }
             staged_quant = grouped_quant and read_switch("DG_LL_COMBINE_STAGED_QUANT", false);
-            interleave_rows = optimize_send and args.urma_channels == nullptr and
+            interleave_rows = pack_rows == 1 and optimize_send and args.urma_channels == nullptr and
                               config.pod_union_sync == mega_moe::layout::PodUnionSync::kOff and config.num_ranks == 64 and args.num_tokens == 256 and
                               config.num_max_tokens_per_rank == 256 and config.num_topk == 6 and config.num_experts == 384 and
                               config.num_shared_experts == 1 and args.y.scalar_type() == torch::kBFloat16 and args.rms_weight == nullptr;
         }
     }
-    const auto sender_args = (interleave_rows or grouped_quant)
-        ? std::format(", {}, {}, {}", interleave_rows, grouped_quant, staged_quant) : "";
+    const auto sender_args = (interleave_rows or grouped_quant or pack_rows > 1)
+        ? std::format(", {}, {}, {}, {}", interleave_rows, grouped_quant, staged_quant, pack_rows) : "";
     const auto code = std::format(R"(
 #define DEEP_GEMM_COMBINE_URMA {}
 #include <deep_gemm/mega_moe.hpp>
