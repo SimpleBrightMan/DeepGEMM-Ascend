@@ -16,6 +16,11 @@ constexpr uint32_t kCombineScaleScratchBytes = 256;
 // LL compact routes carry two 15-bit indices below the arrival bit.
 constexpr uint32_t kReturnShift = 15, kRouteMask = (1u << kReturnShift) - 1;
 
+// Expected rows sent by one source rank to one expert under balanced routing.
+constexpr uint32_t auto_urma_pack_rows(uint32_t source_tokens, uint32_t topk, uint32_t experts) {
+    return uint64_t{source_tokens} * topk >= uint64_t{5} * experts ? 3 : 2;
+}
+
 __aicore__ constexpr bool is_combine_mxfp8(CombineWireFormat format) {
     return format == CombineWireFormat::MxFp8 or format == CombineWireFormat::MxFp8Optimized;
 }

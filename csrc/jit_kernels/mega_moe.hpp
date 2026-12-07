@@ -76,12 +76,17 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
         grouped_quant = config.hidden % (4 * mega_moe::layout::kCombineMxGroup) == 0 and
                         read_switch("DG_LL_COMBINE_GROUPED_QUANT", optimize_send);
         if (wire_format == "MxFp8Optimized" and config.hidden == 5120) {
-            if (const auto setting = std::getenv("DG_LL_COMBINE_PACK")) {
-                const std::string_view value(setting);
-                DJ_HOST_ASSERT(value == "1" or value == "2" or value == "3", "DG_LL_COMBINE_PACK must be 1, 2 or 3");
+            const bool can_pack = config.num_topk == 6 and config.num_max_tokens_per_rank <= 4096 and
+                                  args.y.scalar_type() == torch::kBFloat16 and args.rms_weight == nullptr;
+            const char* setting = std::getenv("DG_LL_COMBINE_PACK");
+            const std::string_view value = setting == nullptr ? "auto" : setting;
+            if (value == "auto") {
+                if (can_pack and args.urma_channels != nullptr)
+                    pack_rows = mega_moe::layout::auto_urma_pack_rows(args.num_tokens, config.num_topk, config.num_experts);
+            } else {
+                DJ_HOST_ASSERT(value == "1" or value == "2" or value == "3", "DG_LL_COMBINE_PACK must be auto, 1, 2 or 3");
                 pack_rows = value.front() - '0';
-                DJ_HOST_ASSERT(pack_rows == 1 or (config.num_topk == 6 and config.num_max_tokens_per_rank <= 4096 and
-                               args.y.scalar_type() == torch::kBFloat16 and args.rms_weight == nullptr),
+                DJ_HOST_ASSERT(pack_rows == 1 or can_pack,
                                "Packed combine requires Top-6, capacity <= 4096, BF16 output and no RMSNorm");
             }
             staged_quant = grouped_quant and read_switch("DG_LL_COMBINE_STAGED_QUANT", false);

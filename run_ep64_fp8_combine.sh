@@ -135,10 +135,14 @@ def check_pair(case, urma_rows, ranks_per_host):
     dist.all_reduce(expected, group=group)
     expected = expected[rank].item()
     packed = os.getenv('PACK_AB') == '1'
-    variants = [('1', 1), ('1', 2), ('1', 3)] if packed else [('0', 1), ('1', 1)]
+    variants = [('1', 1), ('1', 2), ('1', 3), ('1', 'auto')] if packed else [('0', 1), ('1', 1)]
     transports = [False, True] if urma_rows is not None else [False]
     reference = None
-    for index, (via_urma, flag, width) in enumerate((u, f, w) for u in transports for f, w in variants):
+    histograms = {}
+    for index, (via_urma, flag, setting) in enumerate((u, f, w) for u in transports for f, w in variants):
+        width = setting
+        if setting == 'auto':
+            width = (3 if case.y.size(0) * k >= 5 * buf.num_experts else 2) if via_urma else 1
         poison = 0x31 + index * 17
         torch.npu.synchronize()
         dist.barrier(buf.group)
@@ -148,7 +152,7 @@ def check_pair(case, urma_rows, ranks_per_host):
         y = torch.full_like(case.y, float('nan'))
         torch.npu.synchronize()
         dist.barrier(buf.group)
-        with patch.dict(os.environ, DG_LL_COMBINE_STAGED_QUANT=flag, DG_LL_COMBINE_PACK=str(width)):
+        with patch.dict(os.environ, DG_LL_COMBINE_STAGED_QUANT=flag, DG_LL_COMBINE_PACK=str(setting)):
             case.run_fused(out=y, low_latency=True, combine_urma=via_urma)
         torch.npu.synchronize()
         dist.barrier(buf.group)
@@ -195,9 +199,12 @@ def check_pair(case, urma_rows, ranks_per_host):
         if counts[:7].any().item():
             raise RuntimeError(f'BS{y.size(0)} staged={flag} pack={width} urma={via_urma} global '
                                f'[data, scale, output, nonfinite, tail, bad_map, bad_WQE, rows, singles, pairs, triples]={counts.tolist()}')
+        n, n1, n2, n3 = counts[7:].tolist()
+        if setting == 'auto' and (n1, n2, n3) != histograms[via_urma, width]:
+            raise RuntimeError(f'Auto tiling does not match forced width {width} for BS{y.size(0)}')
+        histograms[via_urma, width] = (n1, n2, n3)
         if rank == 0:
-            n, n1, n2, n3 = counts[7:].tolist()
-            print(f'BS{y.size(0)} staged={flag} pack={width} urma={via_urma} PASS rows={n} '
+            print(f'BS{y.size(0)} staged={flag} pack={setting} urma={via_urma} PASS rows={n} '
                   f'WRITE1={n1} WRITE2={n2} WRITE3={n3}', flush=True)
 
 
