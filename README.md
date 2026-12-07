@@ -197,6 +197,16 @@ V5 按启动器的节点顺序将前四台、后四台分组。POD 上应按实�
 Mixed M-block 的路由会进入 V5 内的固定 M-block 分段路径。
 
 
+### LL MXFP8 Combine
+
+设置 `DG_MEGA_MOE_LL_COMBINE=mxfp8 DG_LL_FP8_COMBINE=1` 可在 MTE 和 URMA 上使用同一种 MXFP8 行格式。H=5120 的每个 routed 行含 5120 B E4M3 数据和 160 B E8M0 scale，共享专家仍为 BF16。`DG_LL_COMBINE_STAGED_QUANT=1` 启用分段量化，默认 0 使用 grouped。`DG_LL_COMBINE_GROUPED_QUANT=0` 可关闭分组量化和依赖它的 staged 路径。
+
+同机 MTE 直接把 UB 中的 packed 行写到接收槽。URMA 先将其写回原 GMM2 输出行的前部，再按原窗口批量提交 WRITE；源行复用和接收端就绪均遵循原有 CQ 回收边界。BS256 交错行只用于原有非 POD 的纯 MTE 特化。
+
+在 node0 的共享 checkout 运行 `bash run_ep64_fp8_combine.sh --quant-ab`。默认测试 BS256/V0、BS1024/V5，对同一输入核对 MTE、URMA 两种 transport 的 grouped/staged data、scale、最终 BF16 输出以及实际 URMA WRITE 行数。可设 `ROUTING=skew`、`COMBINE_POLICY=mte`、`ENABLE_TIMER=1`、`CLOCK_ALIGN=0`，已有本提交扩展时可用 `SKIP_BUILD=1`。
+
+新采集使用 timer v7，离线支持 v3/v4/v5/v6 raw。`AIV_COMBINE_BLOCK` 在 MTE 最后一笔写回结束；URMA 特化的 `AIV_COMBINE_PACK_BLOCK` 记录本核当前 block/pass 到本地 MTE3 退休的区间，网络 CQ 仍按批次回收。独立 pass 使用独立记录，前 256 次按核标记 pool M-block。原始 CSV 保留 WAIT；导出时可使用 `--grouped` 汇聚物理核并隐藏 WAIT。
+
 在希望归档结果的目录运行，脚本路径替换为实际 checkout 的绝对路径：
 
 ```bash
@@ -221,7 +231,7 @@ python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 1
 #### 单机 EP8：采集 Flash EP64 算量模拟的设备侧 timer
 
 这个候选基于官方 DS + timer `fc5a2b9`（上游 `fd5d22d`），未带批量反量化与 UB 交错优化。
-当前采集使用 timer v8，支持离线解码 v4 原始数据。分别重新编译、安装 DeepGEMM（Python、C++ 扩展和 JIT 头文件用同一个版本）。
+当前采集使用 timer v9，支持离线解码 v3 至 v8 原始数据。分别重新编译、安装 DeepGEMM（Python、C++ 扩展和 JIT 头文件用同一个版本）。
 真实 EP64 共 384 个 routed experts，每 rank 6 个。这里用实际 EP8、48 个 routed experts 保持每 rank 6 个，
 H5120 / I2304 / TopK6；exact balanced 路由下每专家收 BS 条。`shared=1` 是 Flash 配置，`shared=0` 只是附加对照。
 这是单机算量模拟，不是 EP64 通信、拓扑或端到端实测。用 8 张健康独占卡；两版各用独立 JIT 缓存和输出目录。
@@ -257,13 +267,13 @@ deep_gemm.fp8_fp4_mega_moe(y, l1_weights, l2_weights, sym_buffer, timer=timer)
 export_trace(timer.cpu().numpy(), "traces/my_run", rank=global_rank)
 ```
 
-每次采集使用新 buffer 或在同一 stream 中先清零；在 kernel 完成前不要释放或复用。单 rank 的设备 buffer 约 225 MiB；每个逻辑核、每类动态事件上限 8192 条，超限会报错，不输出截断结果。默认 `timer=None`，JIT 使用关闭打点的特化。
+每次采集使用新 buffer 或在同一 stream 中先清零；在 kernel 完成前不要释放或复用。单 rank 的设备 buffer 约 299 MiB；每个逻辑核、每类动态事件上限 8192 条，超限会报错，不输出截断结果。默认 `timer=None`，JIT 使用关闭打点的特化。
 
 `*_ISSUE` 标的是 Scalar 发出指令的区间，不是 DMA、向量或 FIX 完成。v4 归档里的 ISSUE 仍按原始下发时间显示。
 
 #### 区域 X：真实 Flash EP64
 
-只跑 Dispatch-pair 候选（balanced BS32/64/96/128/256/512/1024，另跑 BS1024 skew；不跑官方、无 BS4096），并在一次启动里收齐整核耗时和 v8 timer JSON：
+只跑 Dispatch-pair 候选（balanced BS32/64/96/128/256/512/1024，另跑 BS1024 skew；不跑官方、无 BS4096），并在一次启动里收齐整核耗时和 v9 timer JSON：
 用 [区域 X 候选运行手册](tests/dispatch_pair_ep64_x.md)。下面的 OFF/ON 命令保留给独立 timer 开销实验。
 
 按原来的共享盘 runbook 构建、校验并分发候选 wheel。继续用同一批 8 台节点、同一个 CANN/驱动与 host 兼容补丁；
@@ -292,7 +302,7 @@ BS32 每核最多一行；BS1024 首波的 172032 对相邻候选里同源行对
 要验双行分支，可用单机 EP8 的上面命令先采 BS1024，再在 EP64 上把 `--routing balanced` 换成 `--routing skew`
 单独采一组 BS1024，并跑同路由的原版对照。只有 trace 确认 `dispatch_rows=2` 才算实机覆盖了分支。
 
-#### Timer v8 泳道和完成边界
+#### Timer v9 泳道和完成边界
 
 每个物理核组按 AIC、AIV0、AIV1 Dispatch、AIV1 SwiGLU、AIV1 Combine 顺序显示。AIC 的 WAIT 隐藏在 JSON 视图中，原始 CSV 保留等待、轮询、同步和归约事件。JSON 的 `raw_event_count`、`visible_event_count` 分别对应 CSV 总记录数和可见事件数。
 

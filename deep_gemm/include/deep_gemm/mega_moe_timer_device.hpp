@@ -10,6 +10,7 @@ template <bool Enabled>
 class PipelineTimer {
     __gm__ int64_t* data_;
     uint32_t lane_;
+    bool vector_completion_;
     uint32_t counts_[DYNAMIC_TYPE_COUNT_ENUM]{};
 
     __aicore__ void write(uint32_t slot, bool end) {
@@ -18,7 +19,9 @@ class PipelineTimer {
     }
 
 public:
-    __aicore__ PipelineTimer(__gm__ int64_t* data, uint32_t lane) : data_(data), lane_(lane) {}
+    __aicore__ PipelineTimer(__gm__ int64_t* data, uint32_t lane, bool vector_completion = false)
+        : data_(data), lane_(lane), vector_completion_(vector_completion) {}
+    __aicore__ bool vector_completion() const { return vector_completion_; }
     __aicore__ void start(FixedTiming type) {
         if (data_ != nullptr and lane_ < N_CORE_COUNT and static_cast<uint32_t>(type) < FIXED_TIMING_COUNT)
             write(type, false);
@@ -60,7 +63,7 @@ public:
         asc_store_dev(pair + 1, end);
         // Keep field widths and family order in sync with timer.py.
         const uint32_t family = type == AIV_DISPATCH_BLOCK ? 0 : type == AIV_SWIGLU_TILE ? 1 :
-                                type == AIV_SHARED_SWIGLU_TILE ? 2 : 3;
+                                type == AIV_SHARED_SWIGLU_TILE ? 2 : type == AIV_COMBINE_BLOCK ? 3 : 4;
         const int64_t tag = block | (int64_t{n} << 24) | (int64_t{rows} << 40) |
                             (int64_t{pass} << 50) | (int64_t{pairs} << 52) | (int64_t{urma} << 56);
         asc_store_dev(data_ + WORK_TAG_BASE + (lane_ / 3) * WORK_TAGS_PER_CORE + family * MAX_DYNAMIC_ITER + index, tag);
@@ -79,7 +82,8 @@ public:
 template <>
 class PipelineTimer<false> {
 public:
-    __aicore__ PipelineTimer(__gm__ int64_t*, uint32_t) {}
+    __aicore__ PipelineTimer(__gm__ int64_t*, uint32_t, bool = false) {}
+    __aicore__ constexpr bool vector_completion() const { return false; }
     __aicore__ void start(FixedTiming) {}
     __aicore__ void end(FixedTiming) {}
     __aicore__ uint32_t begin(DynamicTimingType) { return 0; }

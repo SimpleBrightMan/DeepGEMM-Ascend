@@ -48,6 +48,45 @@ class Raw:
 
 
 class TimerTests(unittest.TestCase):
+    def test_archived_timer_layouts(self):
+        # Fixed fields, dynamic families and tag sidecars in the historical device headers.
+        for version, fixed, families, tags in [(3, 6, 17, 0), (4, 7, 18, 4), (5, 6, 27, 0), (6, 6, 27, 0)]:
+            with self.subTest(version=version):
+                clocks = ((fixed + families * 8192) * 2 + 15) // 16 * 16
+                counts = (families + 15) // 16 * 16
+                size = 96 * (clocks + counts + tags * 256)
+
+                class Archive(Raw):
+                    def __len__(self):
+                        return size
+
+                raw = Archive()
+                raw.data.clear()
+                for lane in range(96):
+                    pos = lane * clocks
+                    raw.data.update({pos: 100, pos + 1: 900, pos + clocks - 1: version})
+                sender = 15
+                raw.data[96 * clocks + 2 * counts + sender] = 1
+                pos = 2 * clocks + 2 * (fixed + sender * 8192)
+                raw.data.update({pos: 200, pos + 1: 300})
+                event = next(e for e in timer.decode(raw) if e[4] == 0)
+                self.assertEqual(event[3:8], ('AIV_COMBINE_BLOCK' if version == 6 else 'AIV_COMBINE_ISSUE',
+                                             0, 200, 300, 0 if version == 6 else None))
+
+    def test_local_urma_preparation_is_distinct_from_mte_completion(self):
+        raw = Raw()
+        raw.event(2, 'AIV_COMBINE_PACK_BLOCK', 1200, 1500, tile=5)
+        raw.event(5, 'AIV_COMBINE_BLOCK', 1600, 2000, tile=11)
+        with TemporaryDirectory() as directory:
+            timer.export_trace(raw, directory, grouped=True)
+            with (Path(directory) / 'rank0000_timer.csv').open() as f:
+                blocks = {r['family']: (r['pool_m_block'], r['category']) for r in csv.DictReader(f)
+                          if r['family'] in ('AIV_COMBINE_BLOCK', 'AIV_COMBINE_PACK_BLOCK')}
+            self.assertEqual(blocks, {'AIV_COMBINE_BLOCK': ('11', 'block_send_completion'),
+                                      'AIV_COMBINE_PACK_BLOCK': ('5', 'local_payload_preparation')})
+            result = json.loads((Path(directory) / 'rank0000_timer.json').read_text())
+            self.assertFalse(any(e['name'] == 'KERNEL_TIMING' for e in result['traceEvents']))
+
     def test_timer_off_measurement_requires_correct_mode_and_common_clock(self):
         import shutil
         from types import SimpleNamespace
@@ -249,12 +288,15 @@ class TimerTests(unittest.TestCase):
             def __len__(self):
                 return timer.V4_BUFFER_SIZE
         raw = Legacy()
+        _, _, _, tags, clocks, counts, _, _ = timer._dimensions(4)
+        raw.data.clear()
         for lane in range(timer.N_CORE_COUNT):
-            raw.data[lane * timer.COUNTERS_PER_CORE + timer.VERSION_OFFSET] = 4
-        raw.data[timer.N_TIMING_COUNTER + 2 * timer.DYNAMIC_ITER_PER_CORE + 1] = 1
-        offset = 2 * timer.COUNTERS_PER_CORE + 2 * (len(timer.FIXED_NAMES) + timer.MAX_DYNAMIC_ITER)
+            pos = lane * clocks
+            raw.data.update({pos: 1000, pos + 1: 6000, pos + clocks - 1: 4})
+        raw.data[timer.N_CORE_COUNT * clocks + 2 * counts + 1] = 1
+        offset = 2 * clocks + 2 * (len(timer.FIXED_NAMES) + timer.MAX_DYNAMIC_ITER)
         raw.data[offset], raw.data[offset + 1] = 1200, 1600
-        raw.data[timer.N_TIMING_COUNT_END + 9 * timer.MAX_TAGGED_ITER] = 17
+        raw.data[timer.N_CORE_COUNT * (clocks + counts) + (2 * len(tags) + 1) * timer.MAX_TAGGED_ITER] = 17
         with TemporaryDirectory() as directory:
             timer.export_trace(raw, directory)
             result = json.loads((Path(directory) / 'rank0000_timer.json').read_text())

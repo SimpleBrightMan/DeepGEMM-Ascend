@@ -9,7 +9,7 @@ import sys
 
 
 # Keep in sync with include/deep_gemm/mega_moe_timer.hpp.
-TIMER_PROTOCOL_VERSION = 8
+TIMER_PROTOCOL_VERSION = 9
 FIXED_NAMES = [
     'KERNEL_TIMING', 'AIV_METADATA', 'AIC_METADATA_WAIT', 'AIC_END_SYNC',
     'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC', 'AIV_FINAL_REDUCE_POLL',
@@ -25,7 +25,11 @@ DYNAMIC_NAMES_V4 = [
 WORK_FAMILIES = ('AIV_DISPATCH_BLOCK', 'AIV_SWIGLU_TILE', 'AIV_SHARED_SWIGLU_TILE', 'AIV_COMBINE_BLOCK')
 LEGACY_ISSUES = ('AIV_DISPATCH_ISSUE', 'AIV_SWIGLU_ISSUE', 'AIV_SHARED_SWIGLU_ISSUE', 'AIV_COMBINE_ISSUE')
 _REPLACEMENTS = dict(zip(LEGACY_ISSUES, WORK_FAMILIES))
-DYNAMIC_NAMES = [_REPLACEMENTS.get(name, name) for name in DYNAMIC_NAMES_V4]
+DYNAMIC_NAMES_V8 = [_REPLACEMENTS.get(name, name) for name in DYNAMIC_NAMES_V4]
+WORK_FAMILIES += ('AIV_COMBINE_PACK_BLOCK',)
+RECEIVER_FAMILIES = ('AIV_COMBINE_RECV_ISSUE', 'AIV_COMBINE_DEQUANT_REDUCE_ISSUE',
+                     'AIV_COMBINE_WRITEBACK_ISSUE', 'AIV_COMBINE_REDUCE_READY_WAIT', 'AIV_COMBINE_REDUCE_VECTOR')
+DYNAMIC_NAMES = DYNAMIC_NAMES_V8 + ['AIV_COMBINE_PACK_BLOCK', *RECEIVER_FAMILIES]
 MAX_DYNAMIC_ITER = 8192
 N_CORE_COUNT = 96
 COUNTERS_PER_CORE = ((len(FIXED_NAMES) + len(DYNAMIC_NAMES) * MAX_DYNAMIC_ITER) * 2 + 15) // 16 * 16
@@ -36,7 +40,6 @@ MAX_TAGGED_ITER = 256
 TAG_FAMILIES_V4 = ('AIV_DISPATCH_WAIT', 'AIV_DISPATCH_ISSUE', 'AIV_DISPATCH_SYNC', 'AIC_GMM1_ISSUE')
 TAG_FAMILIES = ('AIV_DISPATCH_WAIT', 'AIV_DISPATCH_SYNC', 'AIC_GMM1_ISSUE')
 TAGS_PER_CORE = len(TAG_FAMILIES) * MAX_TAGGED_ITER
-V4_BUFFER_SIZE = N_TIMING_COUNT_END + N_CORE_COUNT * len(TAG_FAMILIES_V4) * MAX_TAGGED_ITER
 WORK_TAG_BASE = N_TIMING_COUNT_END + N_CORE_COUNT * TAGS_PER_CORE
 WORK_TAGS_PER_CORE = len(WORK_FAMILIES) * MAX_DYNAMIC_ITER
 TOTAL_BUFFER_SIZE = WORK_TAG_BASE + (N_CORE_COUNT // 3) * WORK_TAGS_PER_CORE
@@ -51,6 +54,9 @@ AIV_BOTH = {'AIV_REDUCE_ISSUE', 'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC', 
 ENVELOPES = {'KERNEL_TIMING', 'AIV1_SCHED_POLL', 'AIV_FINAL_REDUCE_POLL'}
 
 
+AIV_BOTH.update(RECEIVER_FAMILIES)
+
+
 def allocate_timer(device):
     import torch
 
@@ -58,6 +64,12 @@ def allocate_timer(device):
 
 
 def category(family):
+    if family == 'AIV_COMBINE_BLOCK':
+        return 'block_send_completion'
+    if family == 'AIV_COMBINE_PACK_BLOCK':
+        return 'local_payload_preparation'
+    if family.endswith('_VECTOR'):
+        return 'diagnostic_vector_completion'
     if family in WORK_FAMILIES:
         return 'completion'
     if family.endswith('_ISSUE'):
@@ -71,8 +83,8 @@ def category(family):
     return 'scalar_envelope'
 
 
-def _work_tag(raw, core, family, index):
-    pos = WORK_TAG_BASE + core * WORK_TAGS_PER_CORE + WORK_FAMILIES.index(family) * MAX_DYNAMIC_ITER + index
+def _work_tag(raw, core, family, index, base, work):
+    pos = base + core * len(work) * MAX_DYNAMIC_ITER + work.index(family) * MAX_DYNAMIC_ITER + index
     tag = int(raw[pos])
     block, n = tag & 0xffffff, (tag >> 24) & 0xffff
     rows, phase, pairs = (tag >> 40) & 0x3ff, (tag >> 50) & 3, (tag >> 52) & 15
@@ -91,19 +103,50 @@ def _work_tag(raw, core, family, index):
     return args
 
 
+# v3/v5/v6 were recorded on the MXFP8 MTE branch; v4 is the POD/URMA layout.
+_legacy_dyn = DYNAMIC_NAMES_V4[:17] + ['AIV_COMBINE_LOAD_ISSUE', 'AIV_COMBINE_QUANT_ISSUE',
+    'AIV_COMBINE_PUSH_ISSUE', 'AIV_COMBINE_RECV_ISSUE', 'AIV_COMBINE_DEQUANT_REDUCE_ISSUE',
+    'AIV_COMBINE_WRITEBACK_ISSUE', 'AIV_COMBINE_QUANT_READY_WAIT', 'AIV_COMBINE_QUANT_VECTOR',
+    'AIV_COMBINE_REDUCE_READY_WAIT', 'AIV_COMBINE_REDUCE_VECTOR']
+_SCHEMAS = {3: (FIXED_NAMES[:-1], DYNAMIC_NAMES_V4[:17], ()),
+            4: (FIXED_NAMES, DYNAMIC_NAMES_V4, TAG_FAMILIES_V4),
+            5: (FIXED_NAMES[:-1], _legacy_dyn, ()),
+            6: (FIXED_NAMES[:-1], ['AIV_COMBINE_BLOCK' if s == 'AIV_COMBINE_ISSUE' else s for s in _legacy_dyn], ()),
+            7: (FIXED_NAMES, DYNAMIC_NAMES_V4 + ['AIV_COMBINE_BLOCK', 'AIV_COMBINE_PACK_BLOCK', *RECEIVER_FAMILIES],
+                TAG_FAMILIES_V4 + ('AIV_COMBINE_BLOCK', 'AIV_COMBINE_PACK_BLOCK')),
+            8: (FIXED_NAMES, DYNAMIC_NAMES_V8, TAG_FAMILIES),
+            9: (FIXED_NAMES, DYNAMIC_NAMES, TAG_FAMILIES)}
+
+
+def _dimensions(version):
+    fixed, dynamic, tags = _SCHEMAS[version]
+    work = WORK_FAMILIES if version == 9 else WORK_FAMILIES[:4] if version == 8 else ()
+    clocks = ((len(fixed) + len(dynamic) * MAX_DYNAMIC_ITER) * 2 + 15) // 16 * 16
+    counts = (len(dynamic) + 15) // 16 * 16
+    work_base = N_CORE_COUNT * (clocks + counts + len(tags) * MAX_TAGGED_ITER)
+    size = work_base + N_CORE_COUNT // 3 * len(work) * MAX_DYNAMIC_ITER
+    return size, fixed, dynamic, tags, clocks, counts, work, work_base
+
+
+V4_BUFFER_SIZE = _dimensions(4)[0]
+
+
+def _layout(raw, rank):
+    for version in _SCHEMAS:
+        size, *layout = _dimensions(version)
+        if len(raw) == size and raw[layout[3] - 1] == version:
+            return (version, *layout)
+    raise ValueError(f'rank {rank}: unsupported timer version or size ({len(raw)} int64 values)')
+
+
 def _decode(raw, rank):
-    if len(raw) not in (V4_BUFFER_SIZE, TOTAL_BUFFER_SIZE):
-        raise ValueError(f'rank {rank}: expected {V4_BUFFER_SIZE} or {TOTAL_BUFFER_SIZE} int64 values, got {len(raw)}')
-    legacy = len(raw) == V4_BUFFER_SIZE
-    protocol = 4 if legacy else TIMER_PROTOCOL_VERSION
-    dynamic = DYNAMIC_NAMES_V4 if legacy else DYNAMIC_NAMES
-    tags = TAG_FAMILIES_V4 if legacy else TAG_FAMILIES
+    protocol, fixed, dynamic, tags, clocks, counts, work, work_base = _layout(raw, rank)
     events = []
     for lane in range(N_CORE_COUNT):
         core, lane_idx = divmod(lane, len(LANES))
-        base = lane * COUNTERS_PER_CORE
-        count_base = N_TIMING_COUNTER + lane * DYNAMIC_ITER_PER_CORE
-        version = int(raw[base + VERSION_OFFSET])
+        base = lane * clocks
+        count_base = N_CORE_COUNT * clocks + lane * counts
+        version = int(raw[base + clocks - 1])
         if version != protocol:
             raise ValueError(f'rank {rank} lane {lane}: timer version {version}, expected {protocol}; '
                              'check that the kernel finished and the wheel/JIT headers match the decoder')
@@ -131,31 +174,33 @@ def _decode(raw, rank):
                 raise ValueError(f'rank {rank} lane {lane}: unexpected event {family}')
             tile, rows = None, None
             args = {}
-            if family in WORK_FAMILIES:
-                args = _work_tag(raw, core, family, index)
+            if family in work:
+                args = _work_tag(raw, core, family, index, work_base, work)
                 if family != 'AIV_SHARED_SWIGLU_TILE':
                     tile = args['m_block']
                 if family == 'AIV_DISPATCH_BLOCK':
                     rows = args['rows']
             elif family in tags and 0 <= index < MAX_TAGGED_ITER:
-                tag = int(raw[N_TIMING_COUNT_END + (lane * len(tags) + tags.index(family)) * MAX_TAGGED_ITER + index])
+                tag = int(raw[N_CORE_COUNT * (clocks + counts) + (lane * len(tags) + tags.index(family)) * MAX_TAGGED_ITER + index])
                 if tag < 2 or (family != 'AIV_DISPATCH_ISSUE' and tag & 1):
                     raise ValueError(f'rank {rank} lane {lane}: missing or invalid {family}[{index}] tile tag {tag}')
                 tile = (tag >> 1) - 1
                 if family == 'AIV_DISPATCH_ISSUE':
                     rows = 1 + (tag & 1)
+            if protocol == 6 and family == 'AIV_COMBINE_BLOCK':
+                tile = index
             events.append((rank, core, LANES[lane_idx], family, index, start, end, tile, rows, args))
 
-        for slot, family in enumerate(FIXED_NAMES):
+        for slot, family in enumerate(fixed):
             record(family, -1, slot, optional=slot != 0)
         for event_type, family in enumerate(dynamic):
             count = int(raw[count_base + event_type])
             if not 0 <= count <= MAX_DYNAMIC_ITER:
                 raise ValueError(f'rank {rank} lane {lane}: {family} count {count} exceeds capacity '
                                  f'{MAX_DYNAMIC_ITER} or is invalid; refusing a truncated trace')
-            offset = len(FIXED_NAMES) + event_type * MAX_DYNAMIC_ITER
+            offset = len(fixed) + event_type * MAX_DYNAMIC_ITER
             for index in range(count):
-                record(family, index, offset + index)
+                record(family, index, offset + index, optional=protocol == 6 and family == 'AIV_COMBINE_BLOCK')
     return protocol, events
 
 
@@ -172,7 +217,7 @@ def _track(lane, family):
     return WORK_TRACK.get(_REPLACEMENTS.get(family, family))
 
 
-def export_trace(raw, directory, rank=0, clock_alignment=None):
+def export_trace(raw, directory, rank=0, clock_alignment=None, *, grouped=False):
     """Write a lossless cycle CSV and compact Chrome/Perfetto JSON for one rank."""
     protocol, events = _decode(raw, rank)
     offset = clock_alignment['offset_cycles'] if clock_alignment else 0
@@ -184,30 +229,56 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
         writer = csv.writer(out)
         details = ('m_block', 'n_block', 'pass_id', 'rows', 'dispatch_pairs', 'completion')
         writer.writerow(('rank', 'core', 'lane', 'family', 'local_index', 'start_cycle', 'end_cycle',
-                         'routed_tile', 'dispatch_rows', 'category', *details))
+                         'routed_tile', 'dispatch_rows', 'category', 'pool_m_block', 'timer_protocol', *details))
         for event in events:
-            writer.writerow((*event[:9], category(event[3]), *(event[9].get(k) for k in details)))
+            writer.writerow((*event[:9], category(event[3]),
+                             event[7] if event[3] in ('AIV_COMBINE_BLOCK', 'AIV_COMBINE_PACK_BLOCK') else None,
+                             protocol, *(event[9].get(k) for k in details)))
 
-    with (directory / f'{stem}.json').open('w', encoding='utf-8') as out:
+    write_json(events, directory / f'{stem}.json', rank, protocol, offset, origin, clock_alignment, grouped)
+    return len(events)
+
+
+def write_json(events, path, rank, protocol, offset, origin, clock_alignment, grouped):
+    # In v9 the local preparation span overlaps the full remote completion span.
+    # The default upstream view has five tracks. Keep the extra detail in its own grouped track.
+    prep = 'AIV_COMBINE_PACK_BLOCK'
+    separate = grouped and any(e[3] == prep for e in events)
+    tracks = TRACKS + (('AIV_1_Local_Payload',) if separate else ())
+    with path.open('w', encoding='utf-8') as out:
         # Stream JSON records: don't keep a second full list of Python event objects.
         out.write('{"traceEvents":[')
-        for lane in range(N_CORE_COUNT // len(LANES) * len(TRACKS)):
-            core, lane_idx = divmod(lane, len(TRACKS))
-            label = TRACKS[lane_idx]
-            for name, args in (('thread_name', {'name': f'group_{core:02d}_{label}'}),
+        first = True
+        def emit(record):
+            nonlocal first
+            if not first:
+                out.write(',')
+            json.dump(record, out, separators=(',', ':'))
+            first = False
+
+        cores = N_CORE_COUNT // len(LANES)
+        if grouped:
+            for core in range(cores):
+                emit(dict(ph='M', name='process_name', pid=rank * cores + core, tid=0,
+                          args={'name': f'Rank {rank:04d} · AI Core {core:02d}'}))
+        for lane in range(cores * len(tracks)):
+            core, track = divmod(lane, len(tracks))
+            for name, args in (('thread_name', {'name': f'group_{core:02d}_{tracks[track]}'}),
                                ('thread_sort_index', {'sort_index': lane})):
-                if lane or name != 'thread_name':
-                    out.write(',')
-                json.dump(dict(ph='M', name=name, pid=rank, tid=lane, args=args), out, separators=(',', ':'))
+                emit(dict(ph='M', name=name, pid=(rank * cores + core if grouped else rank), tid=lane, args=args))
         visible = 0
         for _, core, lane, family, index, start, end, tile, rows, details in events:
             track = _track(lane, family)
+            if family == prep:
+                track = len(TRACKS) if separate else (4 if protocol == 7 else None)
+            if grouped and (family == 'KERNEL_TIMING' or family.endswith('_WAIT')):
+                continue
             if track is None:
                 continue
             name = family if index < 0 else f'{family}_{index}'
-            tid = core * len(TRACKS) + track
+            tid = core * len(tracks) + track
             duration = (end - start) / CYCLES_PER_US
-            event = dict(ph='X', name=name, cat=category(family), pid=rank, tid=tid,
+            event = dict(ph='X', name=name, cat=category(family), pid=(rank * cores + core if grouped else rank), tid=tid,
                          ts=(start + offset - origin) / CYCLES_PER_US)
             if family in ENVELOPES:
                 # 包络与实际工作重叠，用同轨标记保留区间，避免查看器再堆一层泳道。
@@ -220,8 +291,7 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
                 event.setdefault('args', {})['routed_tile'] = tile
                 if rows is not None:
                     event['args']['dispatch_rows'] = rows
-            out.write(',')
-            json.dump(event, out, separators=(',', ':'))
+            emit(event)
             visible += 1
         out.write('],"metadata":')
         json.dump(dict(timer_protocol=protocol, cycles_per_us=CYCLES_PER_US,
@@ -238,7 +308,27 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
                        index='sequence within this lane and event family, not a global tile ID'),
                   out, separators=(',', ':'))
         out.write('}\n')
-    return len(events)
+    return visible
+
+
+def regroup_csv(path, out_dir):
+    with Path(path).open(encoding='utf-8-sig', newline='') as f:
+        rows = csv.DictReader(f)
+        events, versions = [], set()
+        for row in rows:
+            versions.add(int(row.get('timer_protocol') or (8 if 'completion' in row else 4 if 'routed_tile' in row else 3)))
+            tile = row.get('routed_tile') or row.get('pool_m_block')
+            events.append((int(row['rank']), int(row['core']), row['lane'], row['family'],
+                           int(row['local_index']), int(row['start_cycle']), int(row['end_cycle']),
+                           int(tile) if tile else None, int(row['dispatch_rows']) if row.get('dispatch_rows') else None,
+                           {k: (v if k == 'completion' else int(v)) for k, v in row.items() if v and
+                            k in ('m_block', 'n_block', 'pass_id', 'rows', 'dispatch_pairs', 'completion')}))
+    if not events or len(versions) != 1 or len({e[0] for e in events}) != 1:
+        raise ValueError('Expected a nonempty single-rank CSV of one timer version')
+    out_dir = Path(out_dir)
+    out_dir.mkdir(exist_ok=True, parents=True)
+    return write_json(events, out_dir / Path(path).with_suffix('.json').name, events[0][0],
+                      versions.pop(), 0, min(e[5] for e in events), None, True)
 
 
 def main():
@@ -246,16 +336,18 @@ def main():
     parser.add_argument('raw', type=Path, help='raw snapshot, e.g. timer.cpu().numpy().tofile(path)')
     parser.add_argument('--out-dir', required=True, type=Path)
     parser.add_argument('--rank', default=0, type=int)
+    parser.add_argument('--grouped', action='store_true', help='group cores and hide wait tracks in the JSON view')
     args = parser.parse_args()
-    size = args.raw.stat().st_size
-    if size not in (V4_BUFFER_SIZE * 8, TOTAL_BUFFER_SIZE * 8):
-        parser.error(f'expected a v4 or v{TIMER_PROTOCOL_VERSION} timer buffer')
+    if args.raw.suffix.lower() == '.csv':
+        return regroup_csv(args.raw, args.out_dir)
+    if args.raw.stat().st_size % 8:
+        parser.error(f'expected exactly {TOTAL_BUFFER_SIZE * 8} bytes for protocol v{TIMER_PROTOCOL_VERSION}')
     raw = array('q')
     with args.raw.open('rb') as stream:
-        raw.fromfile(stream, size // 8)
+        raw.fromfile(stream, args.raw.stat().st_size // 8)
     if sys.byteorder != 'little':
         raw.byteswap()
-    print(f'{export_trace(raw, args.out_dir, args.rank)} events written to {args.out_dir}')
+    print(f'{export_trace(raw, args.out_dir, args.rank, grouped=args.grouped)} events written to {args.out_dir}')
 
 
 if __name__ == '__main__':
