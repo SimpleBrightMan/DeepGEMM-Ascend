@@ -73,6 +73,35 @@ class TimerTests(unittest.TestCase):
                 self.assertEqual(event[3:8], ('AIV_COMBINE_BLOCK' if version == 6 else 'AIV_COMBINE_ISSUE',
                                              0, 200, 300, 0 if version == 6 else None))
 
+    def test_archived_v7_and_v8_work(self):
+        for version, families, tags, work in ((7, 25, 6, 0), (8, 18, 3, 4)):
+            clocks, counts = ((7 + families * 8192) * 2 + 15) // 16 * 16, 32
+            tag_base = 96 * (clocks + counts)
+            work_base = tag_base + 96 * tags * 256
+            class Archive(Raw):
+                def __len__(self):
+                    return work_base + 32 * work * 8192
+            raw = Archive()
+            raw.data.clear()
+            lane, core = 5, 1
+            for i in range(96):
+                pos = i * clocks
+                raw.data.update({pos: 100, pos + 1: 900, pos + clocks - 1: version})
+            family = 19 if version == 7 else 15
+            raw.data[96 * clocks + lane * counts + family] = 1
+            pos = lane * clocks + 2 * (7 + family * 8192)
+            raw.data.update({pos: 200, pos + 1: 500})
+            if version == 7:
+                raw.data[tag_base + (lane * tags + 5) * 256] = (11 + 1) * 2
+            else:
+                raw.data[work_base + (core * work + 3) * 8192] = 11 | 3 << 40 | 1 << 56
+            _, events = timer._decode(raw, 0)
+            event, = (e for e in events if e[4] == 0)
+            self.assertEqual(event[3], 'AIV_COMBINE_PACK_BLOCK' if version == 7 else 'AIV_COMBINE_BLOCK')
+            self.assertEqual(event[5:8], (200, 500, 11))
+            if version == 8:
+                self.assertEqual(event[9]['completion'], 'CQ+MTE3')
+
     def test_local_urma_preparation_is_distinct_from_mte_completion(self):
         raw = Raw()
         raw.event(2, 'AIV_COMBINE_PACK_BLOCK', 1200, 1500, tile=5)

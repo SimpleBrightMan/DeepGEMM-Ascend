@@ -45,6 +45,7 @@ int main() {
     sender.complete(AIV_SWIGLU_TILE, cycle, 5, 256, 17);
     sender.complete(AIV_COMBINE_BLOCK, cycle, 3, 4, 0, 1, 0, true);
     sender.complete(AIV_COMBINE_BLOCK, cycle, 3, 4, 0, 2, 0, false);
+    sender.complete(AIV_COMBINE_PACK_BLOCK, cycle, 3, 4, 0, 2);
     sender.flush();
     const auto counts = N_TIMING_COUNTER + 2 * DYNAMIC_ITER_PER_CORE;
     assert(data[counts + AIV_DISPATCH_BLOCK] == 1 && data[counts + AIV_COMBINE_BLOCK] == 2);
@@ -53,6 +54,9 @@ int main() {
     const auto combine = WORK_TAG_BASE + 3 * MAX_DYNAMIC_ITER;
     assert(data[combine] == (3LL | (4LL << 40) | (1LL << 50) | (1LL << 56)));
     assert(data[combine + 1] == (3LL | (4LL << 40) | (2LL << 50)));
+
+    assert(data[counts + AIV_COMBINE_PACK_BLOCK] == 1);
+    assert(data[WORK_TAG_BASE + 4 * MAX_DYNAMIC_ITER] == data[combine + 1]);
 
     PipelineTimer<true> second(data.data(), 0);
     for (int i = 0; i <= MAX_DYNAMIC_ITER; ++i)

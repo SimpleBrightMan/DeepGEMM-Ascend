@@ -56,7 +56,7 @@ prepare() {
     fi
     local ext
     ext=$("$python" -c 'from pathlib import Path; import deep_gemm; p=Path(deep_gemm._C.__file__).resolve(); assert p.parent==Path.cwd()/"deep_gemm",p; print(p)')
-    if ! "$python" -c 'import deep_gemm; assert hasattr(deep_gemm._C.SymmBuffer, "_return_map")' || ! LC_ALL=C grep -aFqs DG_LL_COMBINE_STAGED_QUANT "$ext" || LC_ALL=C grep -aFqs DG_LL_COMBINE_SEND_REPLAY "$ext"; then
+    if ! "$python" -c 'import deep_gemm; assert hasattr(deep_gemm._C.SymmBuffer, "_return_map")' || ! LC_ALL=C grep -aFqs 'DG_LL_COMBINE_PACK must be auto' "$ext" || LC_ALL=C grep -aFqs DG_LL_COMBINE_SEND_REPLAY "$ext"; then
         echo "Use SKIP_BUILD=0 to build the packed sender extension in $repo" >&2
         return 1
     fi
@@ -302,6 +302,9 @@ def percentiles(values):
     return [median(values), quantiles(values, n=100, method='inclusive')[94] if len(values) > 1 else values[0]]
 
 modes = ('pack1', 'pack2', 'pack3') if (run / 'pack1').is_dir() else ('grouped', 'staged')
+node0_log, = (run / modes[0]).glob('node0_*.log')
+log = node0_log.read_text()
+backends = dict(re.findall(r'^BS(\d+) combine backend=(mte|v0|v5)$', log, re.M))
 for mode in modes:
     path = run / mode
     args = SimpleNamespace(hosts=range(8), num_processes=8, num_tokens=batches, timer=False, low_latency=1, measure_timer=False,
@@ -314,6 +317,8 @@ for mode in modes:
         args.timer = True
         verify(args, path)
         for idx, bs in enumerate(batches, 1):
+            # v9 URMA also emits the full CQ completion; it overlaps the local preparation span.
+            sender = 'AIV_COMBINE_BLOCK' if backends[str(bs)] == 'mte' else 'AIV_COMBINE_PACK_BLOCK'
             total = {}
             tail = {}
             for p in path.glob(f'node*/case{idx:03d}_bs{bs}_shared1/rank*_timer.csv'):
@@ -324,11 +329,12 @@ for mode in modes:
                             continue
                         key = int(row['rank']), int(row['core'])
                         start, end = int(row['start_cycle']), int(row['end_cycle'])
-                        if row['family'] in ('AIV_COMBINE_BLOCK', 'AIV_COMBINE_PACK_BLOCK'):
+                        if row['family'] == sender:
                             total[key] = total.get(key, 0) + end - start
                             if row['pool_m_block']:
-                                blocks.append((key, (int(row['pool_m_block']), int(row['local_index'])), start, end))
-                        elif row['family'] in ('AIV_DISPATCH_ISSUE', 'AIV_SWIGLU_ISSUE', 'AIV_SHARED_SWIGLU_ISSUE'):
+                                blocks.append((key, (int(row['pool_m_block']), int(row.get('pass_id') or row['local_index'])), start, end))
+                        elif row['family'] in ('AIV_DISPATCH_BLOCK', 'AIV_SWIGLU_TILE', 'AIV_SHARED_SWIGLU_TILE',
+                                                'AIV_DISPATCH_ISSUE', 'AIV_SWIGLU_ISSUE', 'AIV_SHARED_SWIGLU_ISSUE'):
                             last_other[key] = max(last_other.get(key, 0), end)
                 for key, block, start, end in blocks:
                     if start >= last_other.get(key, 0):
@@ -337,10 +343,7 @@ for mode in modes:
                 raise ValueError(f'BS{bs} has no AIV1 combine blocks in {mode}')
             results[mode, bs].extend(percentiles(t / 1000 for t in total.values()))
             tails[mode, bs] = tail
-node0_log, = (run / modes[0]).glob('node0_*.log')
-log = node0_log.read_text()
-backends = dict(re.findall(r'^BS(\d+) combine backend=(mte|v0|v5)$', log, re.M))
-checks = re.findall(r'^BS(\d+) staged=(\d) pack=(\d) urma=(True|False) PASS rows=(\d+) WRITE1=(\d+) WRITE2=(\d+) WRITE3=(\d+)$', log, re.M)
+checks = re.findall(r'^BS(\d+) staged=(\d) pack=(auto|[123]) urma=(True|False) PASS rows=(\d+) WRITE1=(\d+) WRITE2=(\d+) WRITE3=(\d+)$', log, re.M)
 for bs in batches:
     print(f'BS{bs} backend={backends[str(bs)]}')
     expected_rows = None
@@ -358,6 +361,15 @@ for bs in batches:
             raise ValueError(f'Inconsistent URMA counters: BS{bs} {mode}')
         expected_rows = rows
         print(f'  {mode} MTE/URMA PASS rows={rows} WRITEs={n1+n2+n3} singles={n1} pairs={n2} triples={n3}')
+    if modes[0] == 'pack1':
+        width = 3 if bs * 6 >= 5 * 384 else 2
+        for backend in (['False'] if backends[str(bs)] == 'mte' else ['False', 'True']):
+            counts = {w: counter for size, flag, w, u, *counter in checks
+                      if int(size) == bs and flag == '1' and u == backend}
+            chosen = width if backend == 'True' else 1
+            if 'auto' not in counts or counts['auto'] != counts[str(chosen)]:
+                raise ValueError(f'BS{bs} auto does not match width {chosen}, URMA={backend}')
+            print(f'  auto URMA={backend} matches forced {chosen}: data, scales, output and WRITE counts')
     if int(timed):
         common = set.intersection(*(set(tails[m,bs]) for m in modes))
         if common:

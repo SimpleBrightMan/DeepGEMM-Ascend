@@ -199,7 +199,7 @@ Mixed M-block 的路由会进入 V5 内的固定 M-block 分段路径。
 
 ### LL MXFP8 Combine
 
-本实验分支在 node0 物理机运行 `bash run_ep64_fp8_combine.sh --pack-ab`。固定分段量化，依次测试每条 URMA WRITE 最多 1、2、3 行，使用连续三个端口。首次执行编译一次原生扩展，后续可指定 `SKIP_BUILD=1`。脚本按原 token 和 Top-K 序号验证紧凑区、末尾保护区及最终输出，在 `quant-ep64.txt` 记录每种 WRITE 的实际条数、P50/P95 和可选的本地准备耗时。原 `--quant-ab` 仍执行单发 grouped/staged 对照。
+在 node0 物理机运行 `bash run_ep64_fp8_combine.sh --pack-ab`。固定分段量化，依次测试每条 URMA WRITE 最多 1、2、3 行，使用连续三个端口。首次执行编译一次原生扩展，后续可指定 `SKIP_BUILD=1`。脚本按原 token 和 Top-K 序号验证紧凑区、末尾保护区及最终输出，在 `quant-ep64.txt` 记录每种 WRITE 的实际条数、P50/P95 和可选的本地准备耗时。原 `--quant-ab` 仍执行单发 grouped/staged 对照。
 
 优化 MXFP8 的 LL URMA 路径默认自动选择最大拼包行数。均衡路由下，一个来源 rank 发给单个 expert 的期望行数为 `实际每卡 token 数 × Top-K / routed expert 数`。期望值达到 5 时最多三拼，低于 5 时最多双拼。384 个 routed expert、Top-6 时分界为每卡 320 个 token，BS256 选 2、BS1024 选 3。可在所有 rank 设置 `DG_LL_COMBINE_PACK=auto|1|2|3`；`1` 可复验单发。自动拼包适用于 H=5120、Top-6、注册容量不超过 4096、BF16 输出且关闭 RMSNorm 的 URMA 调用。纯 MTE 自动选择单发。
 
@@ -211,7 +211,7 @@ Dispatch 按专家预留连续回传行，复用路由记录中的空闲位传�
 
 在 node0 的共享 checkout 运行 `bash run_ep64_fp8_combine.sh --quant-ab`。默认测试 BS256/V0、BS1024/V5，对同一输入核对 MTE、URMA 两种 transport 的 grouped/staged data、scale、最终 BF16 输出以及实际 URMA WRITE 行数。可设 `ROUTING=skew`、`COMBINE_POLICY=mte`、`ENABLE_TIMER=1`、`CLOCK_ALIGN=0`，已有本提交扩展时可用 `SKIP_BUILD=1`。
 
-新采集使用 timer v7，离线支持 v3/v4/v5/v6 raw。`AIV_COMBINE_BLOCK` 在 MTE 最后一笔写回结束；URMA 特化的 `AIV_COMBINE_PACK_BLOCK` 记录本核当前 block/pass 到本地 MTE3 退休的区间，网络 CQ 仍按批次回收。独立 pass 使用独立记录，前 256 次按核标记 pool M-block。原始 CSV 保留 WAIT；导出时可使用 `--grouped` 汇聚物理核并隐藏 WAIT。
+Timer v9 保留 Dispatch 和 SwiGLU 的整块打点。URMA 下，`AIV_COMBINE_PACK_BLOCK` 从本核看到 GMM2 就绪计到本地 MTE3 完成，`AIV_COMBINE_BLOCK` 从实际处理首行计到本次访问的写入完成（含远端 CQ）。两个区间重叠，不能相加。每次非空访问记录 M-block、pass 和行数。原始 CSV 保留 WAIT，`--grouped` 按物理核展示并隐藏 WAIT。端到端性能以关闭 timer 的采样为准。
 
 在希望归档结果的目录运行，脚本路径替换为实际 checkout 的绝对路径：
 
