@@ -9,7 +9,7 @@ import sys
 
 
 # Keep in sync with include/deep_gemm/mega_moe_timer.hpp.
-TIMER_PROTOCOL_VERSION = 8
+TIMER_PROTOCOL_VERSION = 9
 FIXED_NAMES = [
     'KERNEL_TIMING', 'AIV_METADATA', 'AIC_METADATA_WAIT', 'AIC_END_SYNC',
     'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC', 'AIV_FINAL_REDUCE_POLL',
@@ -95,7 +95,9 @@ def _decode(raw, rank):
     if len(raw) not in (V4_BUFFER_SIZE, TOTAL_BUFFER_SIZE):
         raise ValueError(f'rank {rank}: expected {V4_BUFFER_SIZE} or {TOTAL_BUFFER_SIZE} int64 values, got {len(raw)}')
     legacy = len(raw) == V4_BUFFER_SIZE
-    protocol = 4 if legacy else TIMER_PROTOCOL_VERSION
+    protocol = 4 if legacy else int(raw[VERSION_OFFSET])
+    if not legacy and protocol not in (8, TIMER_PROTOCOL_VERSION):
+        raise ValueError(f'rank {rank}: unsupported timer version {protocol}')
     dynamic = DYNAMIC_NAMES_V4 if legacy else DYNAMIC_NAMES
     tags = TAG_FAMILIES_V4 if legacy else TAG_FAMILIES
     events = []
@@ -148,6 +150,7 @@ def _decode(raw, rank):
 
         for slot, family in enumerate(FIXED_NAMES):
             record(family, -1, slot, optional=slot != 0)
+        lane_events = len(events)
         for event_type, family in enumerate(dynamic):
             count = int(raw[count_base + event_type])
             if not 0 <= count <= MAX_DYNAMIC_ITER:
@@ -156,6 +159,22 @@ def _decode(raw, rank):
             offset = len(FIXED_NAMES) + event_type * MAX_DYNAMIC_ITER
             for index in range(count):
                 record(family, index, offset + index)
+        if protocol == 9 and lane_idx == 2:
+            markers = []
+            for pos in range(lane_events, len(events)):
+                event = events[pos]
+                if event[3] == 'AIV_COMBINE_BLOCK':
+                    if event[5] != event[6]:
+                        raise ValueError('invalid Combine issue instant')
+                    event[9].pop('completion')
+                    events[pos] = (*event[:3], 'AIV_COMBINE_BLOCK_ISSUE', *event[4:])
+                    markers.append(event[5])
+            end = int(raw[base + VERSION_OFFSET - 1])
+            if markers:
+                if not first <= min(markers) <= max(markers) <= end <= last:
+                    raise ValueError('invalid Combine completion cycle')
+                events.append((rank, core, 'AIV1', 'AIV_COMBINE', -1, min(markers), end, None, None, {}))
+            # With no markers the unused end slot may belong to a previous launch.
     return protocol, events
 
 
@@ -169,6 +188,8 @@ def _track(lane, family):
         return None if family.endswith('_WAIT') else 0
     if lane == 'AIV0':
         return 1
+    if family in ('AIV_COMBINE_BLOCK_ISSUE', 'AIV_COMBINE'):
+        return 4
     return WORK_TRACK.get(_REPLACEMENTS.get(family, family))
 
 
@@ -209,7 +230,9 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
             duration = (end - start) / CYCLES_PER_US
             event = dict(ph='X', name=name, cat=category(family), pid=rank, tid=tid,
                          ts=(start + offset - origin) / CYCLES_PER_US)
-            if family in ENVELOPES:
+            if family == 'AIV_COMBINE_BLOCK_ISSUE':
+                event.update(ph='i', s='t')
+            elif family in ENVELOPES:
                 # 包络与实际工作重叠，用同轨标记保留区间，避免查看器再堆一层泳道。
                 event.update(ph='i', s='t', args={'duration_us': duration})
             else:

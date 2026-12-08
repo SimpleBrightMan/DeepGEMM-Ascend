@@ -1,8 +1,8 @@
 #pragma once
 
 namespace AscendTimer {
-// v8: AIV1 completion spans with full M-block/tile identities. v4 used per-issue slots.
-constexpr int TIMER_PROTOCOL_VERSION = 8;
+// v9: Combine block issue instants plus one owner completion cycle.
+constexpr int TIMER_PROTOCOL_VERSION = 9;
 enum FixedTiming {
     KERNEL_TIMING_IDX,
     AIV_METADATA,
@@ -50,5 +50,6 @@ constexpr int WORK_TAG_BASE = N_TIMING_COUNT_END + N_CORE_COUNT * TAGS_PER_CORE;
 constexpr int WORK_TAGS_PER_CORE = 4 * MAX_DYNAMIC_ITER;
 constexpr int TOTAL_BUFFER_SIZE = WORK_TAG_BASE + (N_CORE_COUNT / 3) * WORK_TAGS_PER_CORE;
 constexpr int VERSION_OFFSET = COUNTERS_PER_CORE - 1;
-static_assert(VERSION_OFFSET >= (FIXED_TIMING_COUNT + DYNAMIC_TYPE_COUNT_ENUM * MAX_DYNAMIC_ITER) * 2);
+constexpr int COMBINE_END_OFFSET = VERSION_OFFSET - 1;
+static_assert(COMBINE_END_OFFSET >= (FIXED_TIMING_COUNT + DYNAMIC_TYPE_COUNT_ENUM * MAX_DYNAMIC_ITER) * 2);
 }

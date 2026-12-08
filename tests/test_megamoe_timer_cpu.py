@@ -212,7 +212,8 @@ class TimerTests(unittest.TestCase):
         raw.event(2, 'AIV_SWIGLU_TILE', 3300, 3700, tile=6, n=13, rows=256)
         raw.event(2, 'AIV_SHARED_SWIGLU_TILE', 1700, 2000, tile=0, n=1, rows=17)
         raw.event(2, 'AIV1_SCHED_POLL', 2150, 3050)
-        raw.event(5, 'AIV_COMBINE_BLOCK', 3550, 5100, tile=4, phase=2, rows=3, urma=True)
+        raw.event(5, 'AIV_COMBINE_BLOCK', 3550, 3550, tile=4, phase=2, rows=3)
+        raw.data[5 * timer.COUNTERS_PER_CORE + timer.VERSION_OFFSET - 1] = 5100
         with TemporaryDirectory() as directory:
             count = timer.export_trace(raw, directory, 12)
             stem = Path(directory) / 'rank0012_timer'
@@ -241,8 +242,40 @@ class TimerTests(unittest.TestCase):
         self.assertEqual((dispatch['args']['m_block'], dispatch['args']['dispatch_pairs']), (7, 2))
         self.assertEqual(by_name['AIV_SWIGLU_TILE_0']['args']['n_block'], 13)
         self.assertEqual(by_name['AIV_SHARED_SWIGLU_TILE_0']['tid'], 3)
-        combine = by_name['AIV_COMBINE_BLOCK_0']
-        self.assertEqual((combine['tid'], combine['args']['pass_id'], combine['args']['completion']), (9, 2, 'CQ+MTE3'))
+        combine = by_name['AIV_COMBINE_BLOCK_ISSUE_0']
+        self.assertEqual((combine['tid'], combine['args']['pass_id'], combine['ph'], combine['s']), (9, 2, 'i', 't'))
+        self.assertNotIn('dur', combine)
+        self.assertEqual((by_name['AIV_COMBINE']['ts'], by_name['AIV_COMBINE']['dur']), (2.55, 1.55))
+
+    def test_v9_combine_empty_and_mixed_passes(self):
+        raw = Raw()
+        end_slot = 2 * timer.COUNTERS_PER_CORE + timer.VERSION_OFFSET - 1
+        raw.data[end_slot] = 1700  # An empty sender may reuse a timer from a nonempty launch.
+        self.assertFalse(any(e[3] == 'AIV_COMBINE' for e in timer.decode(raw)))
+        raw.event(2, 'AIV_COMBINE_BLOCK', 1300, 1300, tile=2, rows=1, phase=1)
+        family = timer.DYNAMIC_NAMES.index('AIV_COMBINE_BLOCK')
+        count = timer.N_TIMING_COUNTER + 2 * timer.DYNAMIC_ITER_PER_CORE + family
+        raw.data[count] = 2
+        pair = 2 * timer.COUNTERS_PER_CORE + 2 * (len(timer.FIXED_NAMES) + family * timer.MAX_DYNAMIC_ITER + 1)
+        raw.data[pair] = raw.data[pair + 1] = 2200
+        tag = timer.WORK_TAG_BASE + 3 * timer.MAX_DYNAMIC_ITER + 1
+        raw.data[tag] = 2 | (3 << 40) | (2 << 50)
+        with self.assertRaisesRegex(ValueError, 'completion cycle'):
+            timer.decode(raw)
+        raw.data[end_slot] = 2300
+        spans = [e for e in timer.decode(raw) if e[3] == 'AIV_COMBINE']
+        self.assertEqual([e[5:7] for e in spans], [(1300, 2300)])
+
+    def test_v8_combine_stays_a_block_duration(self):
+        raw = Raw()
+        for lane in range(timer.N_CORE_COUNT):
+            raw.data[lane * timer.COUNTERS_PER_CORE + timer.VERSION_OFFSET] = 8
+        raw.event(2, 'AIV_COMBINE_BLOCK', 1100, 1900, tile=4, rows=2, urma=True)
+        with TemporaryDirectory() as directory:
+            timer.export_trace(raw, directory)
+            trace = json.loads((Path(directory) / 'rank0000_timer.json').read_text())
+        combine, = [e for e in trace['traceEvents'] if e['name'].startswith('AIV_COMBINE')]
+        self.assertEqual((combine['ph'], combine['dur'], combine['args']['completion']), ('X', .8, 'CQ+MTE3'))
 
     def test_legacy_dispatch_keeps_issue_semantics(self):
         class Legacy(Raw):

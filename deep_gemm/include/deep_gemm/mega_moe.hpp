@@ -979,7 +979,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     // Spans can cross scheduler turns. Only the final store of the unit needs a fence.
     int64_t dispatch_start = 0, swiglu_start = 0, combine_start = 0;
     uint32_t dispatch_rows = 0, dispatch_pairs = 0, combine_rows = 0;
-    bool combine_has_urma = false;
+    bool combine_active = false;
+    const auto mark_combine_issue = [&]() __aicore__ {
+        if constexpr (kTimer) {
+            if (combine_rows++ == 0)
+                combine_start = asc_get_system_cycle();
+            combine_active = true;
+        }
+    };
     const auto wait_for_stores = []() __aicore__ {
         notify<PIPE_MTE3, PIPE_S>(kCommDone);
         wait<PIPE_MTE3, PIPE_S>(kCommDone);
@@ -1368,10 +1375,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         const auto src_block = routed_output + kConfig.get_ring_m_idx(pool_block_idx) * kConfig.hidden;
 
         for (uint32_t step_idx = 0; step_idx < (kLowLatency ? 1u : kNumCommRowsPerStep) and push.m_idx_in_block < push.valid_m; ++ step_idx) {
-            if constexpr (kTimer) {
-                if (combine_rows++ == 0)
-                    combine_start = asc_get_system_cycle();
-            }
             const uint32_t m_idx_in_block = push.m_idx_in_block;
             push.m_idx_in_block += kNumAICores;
             const uint32_t stage_idx = push.stage_idx;
@@ -1383,8 +1386,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const uint32_t dst_rank_idx = combine_metadata >> 24;
 #if DEEP_GEMM_COMBINE_URMA
             if (jetty.has_peer(dst_rank_idx)) {
-                if constexpr (kTimer)
-                    combine_has_urma = true;
                 if (jetty.num_written_wqes == 0) {
                     if (jetty_state->head - jetty_state->start_head + batch_rows + 4 >= jetty_state->sq_depth or
                         jetty_state->completions - jetty_state->completed + 1 >= jetty_state->cq_depth)
@@ -1393,6 +1394,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 }
                 const uint64_t dst_offset = kWorkspace.combine_input.offset +
                     static_cast<uint64_t>(combine_m_idx) * kConfig.hidden * sizeof(bfloat16_t);
+                mark_combine_issue();
                 jetty_state->head = jetty.write_at(jetty_state->head, dst_rank_idx, dst_offset, src,
                                                   kConfig.hidden * sizeof(bfloat16_t));
                 if (jetty.num_written_wqes == min(batch_rows, jetty_state->sq_depth - 4))
@@ -1403,6 +1405,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
             // Load a BF16 output row
             asc_lock(PIPE_MTE2, stage_idx);
+            mark_combine_issue();
             copy_gm_to_ub(ub_push_token[stage_idx], src,
                           kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
             asc_unlock(PIPE_MTE2, stage_idx);
@@ -1421,22 +1424,26 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if (push.m_idx_in_block >= push.valid_m) {
             if constexpr (kTimer) {
                 if (combine_rows != 0) {
-#if DEEP_GEMM_COMBINE_URMA
-                    // A descriptor DMA does not imply remote WRITE completion.
-                    if (combine_has_urma) {
-                        submit_urma();
-                        retire_urma();
-                    }
-#endif
-                    wait_for_stores();
                     timer.complete(AIV_COMBINE_BLOCK, combine_start, pool_block_idx, combine_rows,
-                                   0, v4_mixed ? v4_pass : 0, 0, combine_has_urma);
+                                   0, v4_mixed ? v4_pass : 0);
                     combine_rows = 0;
-                    combine_has_urma = false;
                 }
             }
             push.m_idx_in_block = core_idx;
             ++ push.pool_block_idx;
+
+            if constexpr (kTimer) {
+                if (combine_active and push.pool_block_idx == num_routed_m_blocks and
+                    (not kConfig.pod_union_fixed_m or not v4_mixed or v4_pass == 2)) {
+#if DEEP_GEMM_COMBINE_URMA
+                    submit_urma();
+                    retire_urma();
+#endif
+                    wait_for_stores();
+                    timer.end_combine();
+                    combine_active = false;
+                }
+            }
 
             // Enqueue completion publication after this batch's stores, including empty row owners
             if ((not kConfig.pod_union_fixed_m or not v4_mixed or v4_pass == 2) and

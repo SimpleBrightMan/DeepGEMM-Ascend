@@ -1,12 +1,14 @@
-# X 区：只跑 Dispatch-pair 候选，EP64 一次出耗时和 v8 JSON
+# X 区：只跑 Dispatch-pair 候选，EP64 一次出耗时和 v9 JSON
 
 一套 8 节点 × 8 卡，同一个 EP64 session 依次跑 **balanced：BS32、64、96、128、256、512、1024**，最后追加 **BS1024 skew** 检查双行命中。均为每 rank BS、Flash (H5120 / I2304 / E384 / TopK6)、1 个 FP8 共享专家、`low_latency=True`。**不跑官方组，不跑 BS4096，不跑 Golden**。
 
-每个 case：前 10 次真实 forward 热身，再做 20 次 **timer-off** 整核 profiler 采样。后 10 轮逐轮算 64 rank 的 min/max，再各自平均。第 **31** 次真实 forward 打开 v8 timer，只采这一次，不计性能；提前做 JIT dry-run，不发真实 kernel。性能是完整 MegaMoE 融合 kernel 的 `Duration`，不是主机墙钟或整网时间。
+每个 case：前 10 次真实 forward 热身，再做 20 次 **timer-off** 整核 profiler 采样。后 10 轮逐轮算 64 rank 的 min/max，再各自平均。第 **31** 次真实 forward 打开 v9 timer，只采这一次，不计性能；提前做 JIT dry-run，不发真实 kernel。性能是完整 MegaMoE 融合 kernel 的 `Duration`，不是主机墙钟或整网时间。
+
+同一 AIV1 的 `AIV_COMBINE` 从首次实际下发到本核最终完成确认，包含等待下一块 GMM2、攒批和调度间隙。每个非空 M-block/pass 的 `AIV_COMBINE_BLOCK_ISSUE_*` 是瞬时事件，MTE 取第一次搬入，URMA 取第一条 WRITE 描述符构造前的时间。它不表示 doorbell 或对端到达；块边界不额外排空发送队列。Dispatch 和 SwiGLU 仍分别在非空块和 tile 末尾确认 MTE3 完成。关闭 timer 时这些观测栅栏不执行。
 
 ## 1. 协调容器：提前 build 一次（不跑 NPU）
 
-在当前 checkout 根目录执行。CANN 9.3.0.P257，用已有成功 X 构建树里的 pinned 依赖和 `shim_compat`。`DONOR` 若实际路径不同，填该成功构建树，不填 wheel 路径。v8 的 buffer 长度编进了 host 扩展，需要重新编译匹配的 wheel。
+在当前 checkout 根目录执行。CANN 9.3.0.P257，用已有成功 X 构建树里的 pinned 依赖和 `shim_compat`。`DONOR` 若实际路径不同，填该成功构建树，不填 wheel 路径。v9 的 buffer 长度编进了 host 扩展，需要重新编译匹配的 wheel。
 
 ```bash
 set -eo pipefail
