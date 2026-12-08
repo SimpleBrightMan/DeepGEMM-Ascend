@@ -127,18 +127,15 @@ static void __instantiate() {{
     if (args.before_launch)
         args.before_launch();
     const auto stream = get_current_npu_stream();
-    const char* vector_timer = std::getenv("DG_LL_COMBINE_PROFILE_SYNC");
-    const uint32_t trace_vector_completion =
-        args.timer != nullptr and vector_timer != nullptr and std::string_view(vector_timer) == "1";
     if (args.urma_channels != nullptr) {
         jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
                     args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,
-                    args.sym_buffer, args.rms_weight, args.rms_eps, args.timer, trace_vector_completion, args.urma_channels, args.urma_rows);
+                    args.sym_buffer, args.rms_weight, args.rms_eps, args.timer, uint32_t{0}, args.urma_channels, args.urma_rows);
         return;
     }
     jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
                 args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,
-                args.sym_buffer, args.rms_weight, args.rms_eps, args.timer, trace_vector_completion);
+                args.sym_buffer, args.rms_weight, args.rms_eps, args.timer, uint32_t{0});
 }
 
 } // namespace deep_gemm

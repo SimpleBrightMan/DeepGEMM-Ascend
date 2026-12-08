@@ -20,7 +20,7 @@ on_node() {
     shift
     printf -v inner '%q ' env "REPO_DIR=$repo" "PY_BIN=$python" "CANN_ENV=$cann" \
         "BS_LIST=${batches[*]}" "ENABLE_TIMER=$timer" "SKIP_BUILD=$skip" "BASE_PORT=$port" \
-        "COMBINE_POLICY=${COMBINE_POLICY:-auto}" "CLOCK_ALIGN=${CLOCK_ALIGN:-1}" "ROUTING=${ROUTING:-balanced}" "PROFILE_SYNC=${PROFILE_SYNC:-0}" bash "$self" "$@"
+        "COMBINE_POLICY=${COMBINE_POLICY:-auto}" "CLOCK_ALIGN=${CLOCK_ALIGN:-1}" "ROUTING=${ROUTING:-balanced}" bash "$self" "$@"
     if [[ $runtime == host ]]; then printf -v cmd 'bash -lc %q' "$inner"
     else printf -v cmd 'docker exec %q bash -lc %q' "$container" "$inner"; fi
     ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=no "${hosts[node]}" "$cmd"
@@ -83,7 +83,7 @@ worker() {
     export MASTER_ADDR="${hosts[0]}" MASTER_PORT="$((port+step))" WORLD_SIZE=8 RANK="$node"
     export DG_HCCL_LAYER=hybrid HCCL_OP_EXPANSION_MODE=AIV HCCL_CONNECT_TIMEOUT=1200 EP_DISABLE_BARRIER_PROFILING=0
     export DG_MEGA_MOE_LL_COMBINE=mxfp8 DG_LL_FP8_COMBINE=1 DG_LL_COMBINE_OPTIMIZED_SEND=1 DG_LL_COMBINE_GROUPED_QUANT=1
-    export DG_LL_COMBINE_STAGED_QUANT="$staged" DG_LL_COMBINE_PROFILE_SYNC="${PROFILE_SYNC:-0}"
+    export DG_LL_COMBINE_STAGED_QUANT="$staged"
     local dir pid
     printf -v dir '%s/%s/node%02d' "$run" "$phase" "$node"
     mkdir -p "$dir"
@@ -255,10 +255,12 @@ def test(local_rank, directory, timed, routing, batches):
                 # The upstream HBM/Comm estimates assume a BF16 return row.
                 print(f"BS{bs} {stats.partition(' | HBM ')[0]}", flush=True)
             if timed:
+                # Compare the same inputs/backend; collect timer-on kernel PMU samples separately.
+                benchmark(case, skip_baseline_timing=True, low_latency=True, timer=timer,
+                          sample_csv=path/f'rank{rank:04d}_timer_on_msprof.csv')
                 sync_before_forward(group)
                 for _ in range(10):
                     case.run_fused(low_latency=True, timer=timer)
-                timer.zero_()
                 sync_before_forward(group)
                 alignment = None
                 if align:
@@ -296,7 +298,6 @@ from run_megamoe_ep64 import verify
 run, timed, *sizes = sys.argv[1:]
 run, batches = Path(run), list(map(int, sizes))
 results = {}
-tails = {}
 def percentiles(values):
     values = list(values)
     return [median(values), quantiles(values, n=100, method='inclusive')[94] if len(values) > 1 else values[0]]
@@ -317,32 +318,28 @@ for mode in modes:
         args.timer = True
         verify(args, path)
         for idx, bs in enumerate(batches, 1):
-            # v9 URMA also emits the full CQ completion; it overlaps the local preparation span.
-            sender = 'AIV_COMBINE_BLOCK' if backends[str(bs)] == 'mte' else 'AIV_COMBINE_PACK_BLOCK'
-            total = {}
-            tail = {}
-            for p in path.glob(f'node*/case{idx:03d}_bs{bs}_shared1/rank*_timer.csv'):
-                blocks, last_other = [], {}
-                with p.open() as f:
+            kind = 'MTE' if backends[str(bs)] == 'mte' else 'URMA'
+            submit, done = (f'AIV_COMBINE_{kind}_{x}' for x in ('SUBMIT', 'DONE'))
+            nsubmit = ndone = 0
+            samples = []
+            for rank in range(64):
+                folder = path / f'node{rank//8:02d}' / f'case{idx:03d}_bs{bs}_shared1'
+                with (folder/f'rank{rank:04d}_timer_on_msprof.csv').open() as f:
+                    ordered = list(csv.DictReader(f))
+                    if [int(r['iteration']) for r in ordered] != list(range(1, 31)):
+                        raise ValueError(f'Missing timer-on PMU samples for rank {rank}')
+                    samples.append([float(r['duration_us']) for r in ordered])
+                with (folder/f'rank{rank:04d}_timer.csv').open() as f:
                     for row in csv.DictReader(f):
-                        if row['lane'] != 'AIV1':
-                            continue
-                        key = int(row['rank']), int(row['core'])
-                        start, end = int(row['start_cycle']), int(row['end_cycle'])
-                        if row['family'] == sender:
-                            total[key] = total.get(key, 0) + end - start
-                            if row['pool_m_block']:
-                                blocks.append((key, (int(row['pool_m_block']), int(row.get('pass_id') or row['local_index'])), start, end))
-                        elif row['family'] in ('AIV_DISPATCH_BLOCK', 'AIV_SWIGLU_TILE', 'AIV_SHARED_SWIGLU_TILE',
-                                                'AIV_DISPATCH_ISSUE', 'AIV_SWIGLU_ISSUE', 'AIV_SHARED_SWIGLU_ISSUE'):
-                            last_other[key] = max(last_other.get(key, 0), end)
-                for key, block, start, end in blocks:
-                    if start >= last_other.get(key, 0):
-                        tail[key, block] = (end - start) / 1000
-            if not total:
-                raise ValueError(f'BS{bs} has no AIV1 combine blocks in {mode}')
-            results[mode, bs].extend(percentiles(t / 1000 for t in total.values()))
-            tails[mode, bs] = tail
+                        if int(row['timer_protocol']) != 10:
+                            raise ValueError('Rebuild the v10 extension and use matching JIT headers')
+                        nsubmit += row['family'] == submit
+                        ndone += row['family'] == done
+            # Multiple doorbells may share one natural completion observation.
+            on = percentiles(max(t) for t in zip(*samples))
+            off = results[mode, bs]
+            print(f'BS{bs} {mode} {kind} submits={nsubmit} observed_completions={ndone}')
+            off.extend([*on, on[0]-off[0], on[1]-off[1]])
 checks = re.findall(r'^BS(\d+) staged=(\d) pack=(auto|[123]) urma=(True|False) PASS rows=(\d+) WRITE1=(\d+) WRITE2=(\d+) WRITE3=(\d+)$', log, re.M)
 for bs in batches:
     print(f'BS{bs} backend={backends[str(bs)]}')
@@ -370,13 +367,9 @@ for bs in batches:
             if 'auto' not in counts or counts['auto'] != counts[str(chosen)]:
                 raise ValueError(f'BS{bs} auto does not match width {chosen}, URMA={backend}')
             print(f'  auto URMA={backend} matches forced {chosen}: data, scales, output and WRITE counts')
-    if int(timed):
-        common = set.intersection(*(set(tails[m,bs]) for m in modes))
-        if common:
-            for mode in modes:
-                results[mode,bs].extend(percentiles(tails[mode,bs][key] for key in common))
     print('metric (us)                   ' + ' '.join(f'{m:>10}' for m in modes))
-    labels = ('kernel P50', 'kernel P95', 'AIV1 local sum/core P50', 'AIV1 local sum/core P95', 'AIV1 local tail P50', 'AIV1 local tail P95')
+    labels = ('kernel timer-off P50', 'kernel timer-off P95', 'kernel timer-on P50', 'kernel timer-on P95',
+              'timer-on minus off P50', 'timer-on minus off P95')
     for label, values in zip(labels, zip(*(results[m,bs] for m in modes))):
         print(f'{label:29} ' + ' '.join(f'{v:10.3f}' for v in values))
 

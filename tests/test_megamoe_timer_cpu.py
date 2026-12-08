@@ -17,33 +17,31 @@ spec.loader.exec_module(timer)
 class Raw:
     """Sparse stand-in for the full device tensor."""
 
-    def __init__(self):
+    def __init__(self, protocol=timer.TIMER_PROTOCOL_VERSION):
+        self.size, _, self.names, self.tags, self.clocks, self.counts, self.work, self.work_base = timer._dimensions(protocol)
         self.data = {}
         for lane in range(timer.N_CORE_COUNT):
-            base = lane * timer.COUNTERS_PER_CORE
-            self.data.update({
-                base: 1000,
-                base + 1: 6000,
-                base + timer.VERSION_OFFSET: timer.TIMER_PROTOCOL_VERSION,
-            })
+            base = lane * self.clocks
+            self.data.update({base: 1000, base + 1: 6000, base + self.clocks - 1: protocol})
+            if protocol >= 10:
+                self.data[base + self.clocks - 2] = 1
 
     def __len__(self):
-        return timer.TOTAL_BUFFER_SIZE
+        return self.size
 
     def __getitem__(self, index):
         return self.data.get(index, 0)
 
     def event(self, lane, family, start, end, count=1, tile=0, rows=1, n=0, phase=0, pairs=0, urma=False):
-        event_type = timer.DYNAMIC_NAMES.index(family)
-        count_idx = timer.N_TIMING_COUNTER + lane * timer.DYNAMIC_ITER_PER_CORE + event_type
-        self.data[count_idx] = count
-        offset = lane * timer.COUNTERS_PER_CORE + (len(timer.FIXED_NAMES) + event_type * timer.MAX_DYNAMIC_ITER) * 2
+        event_type = self.names.index(family)
+        self.data[96 * self.clocks + lane * self.counts + event_type] = count
+        offset = lane * self.clocks + (len(timer.FIXED_NAMES) + event_type * timer.MAX_DYNAMIC_ITER) * 2
         self.data[offset], self.data[offset + 1] = start, end
-        if family in timer.WORK_FAMILIES:
-            tag = timer.WORK_TAG_BASE + (lane // 3) * timer.WORK_TAGS_PER_CORE + timer.WORK_FAMILIES.index(family) * timer.MAX_DYNAMIC_ITER
+        if family in self.work:
+            tag = self.work_base + ((lane // 3) * len(self.work) + self.work.index(family)) * timer.MAX_DYNAMIC_ITER
             self.data[tag] = tile | n << 24 | rows << 40 | phase << 50 | pairs << 52 | int(urma) << 56
-        if family in timer.TAG_FAMILIES:
-            tag = timer.N_TIMING_COUNT_END + lane * timer.TAGS_PER_CORE + timer.TAG_FAMILIES.index(family) * timer.MAX_TAGGED_ITER
+        if family in self.tags:
+            tag = 96 * (self.clocks + self.counts) + (lane * len(self.tags) + self.tags.index(family)) * timer.MAX_TAGGED_ITER
             self.data[tag] = (tile + 1) * 2 + rows - 1
 
 
@@ -103,7 +101,7 @@ class TimerTests(unittest.TestCase):
                 self.assertEqual(event[9]['completion'], 'CQ+MTE3')
 
     def test_local_urma_preparation_is_distinct_from_mte_completion(self):
-        raw = Raw()
+        raw = Raw(9)
         raw.event(2, 'AIV_COMBINE_PACK_BLOCK', 1200, 1500, tile=5)
         raw.event(5, 'AIV_COMBINE_BLOCK', 1600, 2000, tile=11)
         with TemporaryDirectory() as directory:
@@ -117,7 +115,7 @@ class TimerTests(unittest.TestCase):
             self.assertFalse(any(e['name'] == 'KERNEL_TIMING' for e in result['traceEvents']))
 
     def test_flat_rank_layout_and_legacy_json_conversion(self):
-        raw = Raw()
+        raw = Raw(9)
         raw.event(5, 'AIV_COMBINE_BLOCK', 1350, 1900, tile=12, rows=3, urma=True)
         raw.event(5, 'AIV_COMBINE_PACK_BLOCK', 1300, 1700, tile=12, rows=3)
         raw.event(2, 'AIV_COMBINE_WAIT', 1150, 1200)
@@ -215,7 +213,7 @@ class TimerTests(unittest.TestCase):
         self.assertEqual(result['slowest_rank_us']['p50'], 61.)
         self.assertEqual([r['slowest_rank'] for r in result['iterations']], [1, 1])
 
-    def test_fused_clock_callback_follows_timer_reset_without_double_alignment(self):
+    def test_fused_clock_callback_without_timer_reset_or_double_alignment(self):
         from contextlib import contextmanager
         from types import MethodType, SimpleNamespace
         source = Path(__file__).with_name('test_mega_moe.py').read_text(encoding='utf-8')
@@ -243,7 +241,7 @@ class TimerTests(unittest.TestCase):
         case.run_fused = MethodType(scope['run_fused'], case)
         buffer = SimpleNamespace(zero_=lambda: events.append('zero'))
         self.assertIs(case.run_fused(timer=buffer, combine_urma=True), case.y)
-        self.assertEqual(events, ['context', 'zero', 'sleep', 'kernel', 'validated'])
+        self.assertEqual(events, ['context', 'sleep', 'kernel', 'validated'])
         events.clear()
         case.run_fused(before_launch=lambda: events.append('supplied'))
         self.assertEqual(events, ['supplied', 'kernel'])
@@ -311,7 +309,7 @@ class TimerTests(unittest.TestCase):
                 self.assertEqual(counts, Counter({expert: bs for expert in range(48)}))
 
     def test_export_preserves_lanes_ranges_and_event_kinds(self):
-        raw = Raw()
+        raw = Raw(9)
         raw.event(0, 'AIC_SHARED_GMM1_ISSUE', 1500, 2000)
         raw.event(0, 'AIC_GMM1_WAIT', 1100, 1200)
         raw.event(3, 'AIC_GMM2_WAIT', 1200, 1500)
@@ -354,6 +352,36 @@ class TimerTests(unittest.TestCase):
         self.assertEqual(by_name['AIV_SHARED_SWIGLU_TILE_0']['tid'], 3)
         combine = by_name['AIV_COMBINE_BLOCK_0']
         self.assertEqual((combine['tid'], combine['args']['pass_id'], combine['args']['completion']), (9, 2, 'CQ+MTE3'))
+
+    def test_passive_send_markers_and_tile_issue_spans(self):
+        raw = Raw()
+        raw.event(2, 'AIV_DISPATCH_BLOCK', 1000, 1700, rows=2, pairs=1)
+        raw.event(2, 'AIV_SWIGLU_TILE', 1200, 1600, n=2)
+        for i, name in enumerate(timer.SEND_MARKERS):
+            raw.event(2, name, 1500 + i * 100, 0)  # No end-slot store for instant events.
+        with TemporaryDirectory() as tmp:
+            timer.export_trace(raw, tmp, grouped=True)
+            trace = json.loads((Path(tmp) / 'rank0000_timer.json').read_text())
+        self.assertEqual(trace['metadata']['timer_protocol'], 10)
+        rows = {e['name']: e for e in trace['traceEvents'] if e['ph'] != 'M'}
+        for i, name in enumerate(timer.SEND_MARKERS):
+            e = rows[f'{name}_0']
+            self.assertEqual((e['ph'], e['s'], e['tid'], e['ts']), ('i', 't', 4, (500 + 100*i)/1000))
+            self.assertNotIn('dur', e)
+        self.assertEqual(rows['AIV_DISPATCH_BLOCK_0']['cat'], 'issue')
+        self.assertEqual(rows['AIV_SWIGLU_TILE_0']['cat'], 'issue')
+        self.assertNotIn('AIV_COMBINE_PACK_BLOCK', raw.names)
+        self.assertEqual(sum(e['name']=='thread_name' for e in trace['traceEvents']), 160)
+
+    def test_reused_v10_buffer_ignores_stale_fixed_and_dynamic_slots(self):
+        raw = Raw()
+        # AIC metadata wait and an old dynamic span from a preceding launch.
+        raw.data[4], raw.data[5] = 11, 22
+        raw.event(0, 'AIC_GMM1_ISSUE', 25, 80, count=0)
+        self.assertEqual(len(timer.decode(raw)), timer.N_CORE_COUNT)
+        raw.data[raw.clocks - 2] |= 1 << 2
+        with self.assertRaisesRegex(ValueError, 'invalid AIC_METADATA_WAIT'):
+            timer.decode(raw)
 
     def test_legacy_dispatch_keeps_issue_semantics(self):
         class Legacy(Raw):

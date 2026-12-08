@@ -9,7 +9,7 @@ import sys
 
 
 # Keep in sync with include/deep_gemm/mega_moe_timer.hpp.
-TIMER_PROTOCOL_VERSION = 9
+TIMER_PROTOCOL_VERSION = 10
 FIXED_NAMES = [
     'KERNEL_TIMING', 'AIV_METADATA', 'AIC_METADATA_WAIT', 'AIC_END_SYNC',
     'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC', 'AIV_FINAL_REDUCE_POLL',
@@ -29,7 +29,10 @@ DYNAMIC_NAMES_V8 = [_REPLACEMENTS.get(name, name) for name in DYNAMIC_NAMES_V4]
 WORK_FAMILIES += ('AIV_COMBINE_PACK_BLOCK',)
 RECEIVER_FAMILIES = ('AIV_COMBINE_RECV_ISSUE', 'AIV_COMBINE_DEQUANT_REDUCE_ISSUE',
                      'AIV_COMBINE_WRITEBACK_ISSUE', 'AIV_COMBINE_REDUCE_READY_WAIT', 'AIV_COMBINE_REDUCE_VECTOR')
-DYNAMIC_NAMES = DYNAMIC_NAMES_V8 + ['AIV_COMBINE_PACK_BLOCK', *RECEIVER_FAMILIES]
+DYNAMIC_NAMES_V9 = DYNAMIC_NAMES_V8 + ['AIV_COMBINE_PACK_BLOCK', *RECEIVER_FAMILIES]
+SEND_MARKERS = ('AIV_COMBINE_MTE_SUBMIT', 'AIV_COMBINE_MTE_DONE', 'AIV_COMBINE_URMA_SUBMIT', 'AIV_COMBINE_URMA_DONE')
+DYNAMIC_NAMES = [SEND_MARKERS[0] if n == 'AIV_COMBINE_BLOCK' else n for n in DYNAMIC_NAMES_V8
+                 if n not in ('AIV_COMBINE_WAIT', 'AIV_SHARED_GMM2_WAIT')] + list(SEND_MARKERS[1:])
 MAX_DYNAMIC_ITER = 8192
 N_CORE_COUNT = 96
 COUNTERS_PER_CORE = ((len(FIXED_NAMES) + len(DYNAMIC_NAMES) * MAX_DYNAMIC_ITER) * 2 + 15) // 16 * 16
@@ -41,7 +44,7 @@ TAG_FAMILIES_V4 = ('AIV_DISPATCH_WAIT', 'AIV_DISPATCH_ISSUE', 'AIV_DISPATCH_SYNC
 TAG_FAMILIES = ('AIV_DISPATCH_WAIT', 'AIV_DISPATCH_SYNC', 'AIC_GMM1_ISSUE')
 TAGS_PER_CORE = len(TAG_FAMILIES) * MAX_TAGGED_ITER
 WORK_TAG_BASE = N_TIMING_COUNT_END + N_CORE_COUNT * TAGS_PER_CORE
-WORK_TAGS_PER_CORE = len(WORK_FAMILIES) * MAX_DYNAMIC_ITER
+WORK_TAGS_PER_CORE = 3 * MAX_DYNAMIC_ITER
 TOTAL_BUFFER_SIZE = WORK_TAG_BASE + (N_CORE_COUNT // 3) * WORK_TAGS_PER_CORE
 VERSION_OFFSET = COUNTERS_PER_CORE - 1
 CYCLES_PER_US = 1000  # asc_get_system_cycle uses the 1 GHz system counter.
@@ -63,7 +66,12 @@ def allocate_timer(device):
     return torch.zeros(TOTAL_BUFFER_SIZE, dtype=torch.int64, device=device)
 
 
-def category(family):
+def category(family, protocol=TIMER_PROTOCOL_VERSION):
+    if family in SEND_MARKERS:
+        return 'submit' if family.endswith('_SUBMIT') else 'observed_completion'
+    if protocol >= 10 and family in WORK_FAMILIES[:3]:
+        return 'issue'
+
     if family == 'AIV_COMBINE_BLOCK':
         return 'block_send_completion'
     if family == 'AIV_COMBINE_PACK_BLOCK':
@@ -115,12 +123,13 @@ _SCHEMAS = {3: (FIXED_NAMES[:-1], DYNAMIC_NAMES_V4[:17], ()),
             7: (FIXED_NAMES, DYNAMIC_NAMES_V4 + ['AIV_COMBINE_BLOCK', 'AIV_COMBINE_PACK_BLOCK', *RECEIVER_FAMILIES],
                 TAG_FAMILIES_V4 + ('AIV_COMBINE_BLOCK', 'AIV_COMBINE_PACK_BLOCK')),
             8: (FIXED_NAMES, DYNAMIC_NAMES_V8, TAG_FAMILIES),
-            9: (FIXED_NAMES, DYNAMIC_NAMES, TAG_FAMILIES)}
+            9: (FIXED_NAMES, DYNAMIC_NAMES_V9, TAG_FAMILIES),
+            10: (FIXED_NAMES, DYNAMIC_NAMES, TAG_FAMILIES)}
 
 
 def _dimensions(version):
     fixed, dynamic, tags = _SCHEMAS[version]
-    work = WORK_FAMILIES if version == 9 else WORK_FAMILIES[:4] if version == 8 else ()
+    work = {8: WORK_FAMILIES[:4], 9: WORK_FAMILIES, 10: WORK_FAMILIES[:3]}.get(version, ())
     clocks = ((len(fixed) + len(dynamic) * MAX_DYNAMIC_ITER) * 2 + 15) // 16 * 16
     counts = (len(dynamic) + 15) // 16 * 16
     work_base = N_CORE_COUNT * (clocks + counts + len(tags) * MAX_TAGGED_ITER)
@@ -156,6 +165,8 @@ def _decode(raw, rank):
 
         def record(family, index, slot, optional=False):
             start, end = int(raw[base + slot * 2]), int(raw[base + slot * 2 + 1])
+            if family in SEND_MARKERS:
+                end = start  # One clock read and one GM timestamp per marker.
             if optional and start == end == 0:
                 return
             if not first <= start <= end <= last:
@@ -191,8 +202,12 @@ def _decode(raw, rank):
                 tile = index
             events.append((rank, core, LANES[lane_idx], family, index, start, end, tile, rows, args))
 
+        fixed_mask = int(raw[base + clocks - 2]) if protocol >= 10 else None
+        if fixed_mask is not None and (not fixed_mask & 1 or fixed_mask >> len(fixed)):
+            raise ValueError(f'rank {rank} lane {lane}: invalid fixed-event mask {fixed_mask}')
         for slot, family in enumerate(fixed):
-            record(family, -1, slot, optional=slot != 0)
+            if fixed_mask is None or fixed_mask & (1 << slot):
+                record(family, -1, slot, optional=fixed_mask is None and slot != 0)
         for event_type, family in enumerate(dynamic):
             count = int(raw[count_base + event_type])
             if not 0 <= count <= MAX_DYNAMIC_ITER:
@@ -210,6 +225,8 @@ def decode(raw, rank=0):
 
 
 def _track(lane, family):
+    if family in SEND_MARKERS:
+        return 4
     if lane == 'AIC':
         return None if family.endswith('_WAIT') else 0
     if lane == 'AIV0':
@@ -231,7 +248,7 @@ def export_trace(raw, directory, rank=0, clock_alignment=None, *, grouped=False)
         writer.writerow(('rank', 'core', 'lane', 'family', 'local_index', 'start_cycle', 'end_cycle',
                          'routed_tile', 'dispatch_rows', 'category', 'pool_m_block', 'timer_protocol', *details))
         for event in events:
-            writer.writerow((*event[:9], category(event[3]),
+            writer.writerow((*event[:9], category(event[3], protocol),
                              event[7] if event[3] in ('AIV_COMBINE_BLOCK', 'AIV_COMBINE_PACK_BLOCK') else None,
                              protocol, *(event[9].get(k) for k in details)))
 
@@ -270,9 +287,11 @@ def write_json(events, path, rank, protocol, offset, origin, clock_alignment, gr
             name = family if index < 0 else f'{family}_{index}'
             tid = core * len(tracks) + track
             duration = (end - start) / CYCLES_PER_US
-            event = dict(ph='X', name=name, cat=category(family), pid=rank, tid=tid,
+            event = dict(ph='X', name=name, cat=category(family, protocol), pid=rank, tid=tid,
                          ts=(start + offset - origin) / CYCLES_PER_US)
-            if family in ENVELOPES:
+            if family in SEND_MARKERS:
+                event.update(ph='i', s='t')
+            elif family in ENVELOPES:
                 # 包络与实际工作重叠，用同轨标记保留区间，避免查看器再堆一层泳道。
                 event.update(ph='i', s='t', args={'duration_us': duration})
             else:

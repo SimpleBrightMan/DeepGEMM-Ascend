@@ -21,7 +21,7 @@ from zipfile import ZipFile
 
 MATRIX = ((1024, "balanced"),)
 WARMUP, SAMPLES = 10, 20
-POD_TIMER_PROTOCOLS = (4, 7, 8, 9)
+POD_TIMER_PROTOCOLS = (4, 7, 8, 9, 10)
 RETAINED, TRACE_LEAD_IN = 10, 4
 TRACE_ROUND = WARMUP + SAMPLES + TRACE_LEAD_IN + 1
 NODES, LOCAL = 8, 8
@@ -352,7 +352,8 @@ def rank_worker(local_rank, run, package, out):
                     dist.barrier()
                     ctx.step()
                 samples = durations(profile)
-                timer.zero_()
+                if TIMER_PROTOCOL_VERSION < 10:
+                    timer.zero_()
                 torch.npu.synchronize()
                 dist.barrier()
                 for _ in range(TRACE_LEAD_IN):
