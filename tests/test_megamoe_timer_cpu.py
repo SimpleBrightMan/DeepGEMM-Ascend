@@ -116,6 +116,48 @@ class TimerTests(unittest.TestCase):
             result = json.loads((Path(directory) / 'rank0000_timer.json').read_text())
             self.assertFalse(any(e['name'] == 'KERNEL_TIMING' for e in result['traceEvents']))
 
+    def test_flat_rank_layout_and_legacy_json_conversion(self):
+        raw = Raw()
+        raw.event(5, 'AIV_COMBINE_BLOCK', 1350, 1900, tile=12, rows=3, urma=True)
+        raw.event(5, 'AIV_COMBINE_PACK_BLOCK', 1300, 1700, tile=12, rows=3)
+        raw.event(2, 'AIV_COMBINE_WAIT', 1150, 1200)
+        rank = 17
+        align = {'reference_cycle': 950, 'offset_cycles': 100}
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / f'rank{rank:04d}_timer.json'
+            for grouped in (False, True):
+                timer.export_trace(raw, directory, rank, align, grouped=grouped)
+                trace = json.loads(path.read_text())
+                events = trace['traceEvents']
+                self.assertEqual({e['pid'] for e in events}, {rank})
+                self.assertFalse(any(e['name'] == 'process_name' for e in events))
+                labels = [e for e in events if e['name'] == 'thread_name']
+                sort = [e['args']['sort_index'] for e in events if e['name'] == 'thread_sort_index']
+                self.assertEqual([e['tid'] for e in labels], list(range(32 * 6)))
+                self.assertEqual(sort, list(range(32 * 6)))
+                for core in range(32):
+                    self.assertEqual([e['args']['name'] for e in labels[core*6:core*6+6]],
+                                     [f'group_{core:02d}_{t}' for t in (*timer.TRACKS, 'AIV_1_Local_Payload')])
+                by_name = {e['name']: e for e in events if e['ph'] != 'M'}
+                combine = by_name['AIV_COMBINE_BLOCK_0']
+                local = by_name['AIV_COMBINE_PACK_BLOCK_0']
+                self.assertEqual((combine['tid'], local['tid']), (10, 11))
+                self.assertEqual((local['ts'], local['dur']), (0.45, 0.4))
+                if grouped:
+                    self.assertFalse(any(n == 'KERNEL_TIMING' or '_WAIT' in n for n in by_name))
+
+            # Old grouped JSON used one PID per core but the same TIDs and event times.
+            legacy = json.loads(path.read_text())
+            for e in legacy['traceEvents']:
+                e['pid'] = rank * 32 + e['tid'] // 6
+            legacy['traceEvents'][:0] = [
+                dict(ph='M', name='process_name', pid=rank * 32 + core, tid=0,
+                     args={'name': f'Rank {rank:04d} · AI Core {core:02d}'}) for core in range(32)]
+            path.write_text(json.dumps(legacy))
+            converted = timer.flatten_rank_json(path, Path(directory) / 'flat')
+            self.assertEqual(json.loads(converted.read_text()), trace)
+            self.assertEqual(json.loads(path.read_text()), legacy)
+
     def test_timer_off_measurement_requires_correct_mode_and_common_clock(self):
         import shutil
         from types import SimpleNamespace
@@ -291,6 +333,7 @@ class TimerTests(unittest.TestCase):
         self.assertEqual(result['metadata']['raw_event_count'], count)
         self.assertEqual(result['metadata']['kernel_span_us'], 5)
         tracks = [e for e in result['traceEvents'] if e['name'] == 'thread_name']
+        self.assertEqual({e['pid'] for e in result['traceEvents']}, {12})
         self.assertEqual([e['tid'] for e in tracks], list(range(160)))
         self.assertEqual([e['args']['name'] for e in tracks[:5]],
                          ['group_00_AIC_0', 'group_00_AIV_0', 'group_00_AIV_1_Dispatch',

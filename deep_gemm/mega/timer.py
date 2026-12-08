@@ -48,7 +48,7 @@ CYCLES_PER_US = 1000  # asc_get_system_cycle uses the 1 GHz system counter.
 
 LANES = ('AIC', 'AIV0', 'AIV1')
 TRACKS = ('AIC_0', 'AIV_0', 'AIV_1_Dispatch', 'AIV_1_SwiGLU', 'AIV_1_Combine')
-WORK_TRACK = dict(zip(WORK_FAMILIES, (2, 3, 3, 4)))
+WORK_TRACK = dict(zip(WORK_FAMILIES, (2, 3, 3, 4, 5)))
 AIV0_ONLY = {'AIV_METADATA', 'AIV_GMM1_PROLOGUE_ISSUE', 'AIV_GMM2_PROLOGUE_ISSUE'}
 AIV_BOTH = {'AIV_REDUCE_ISSUE', 'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC', 'AIV_FINAL_REDUCE_POLL'}
 ENVELOPES = {'KERNEL_TIMING', 'AIV1_SCHED_POLL', 'AIV_FINAL_REDUCE_POLL'}
@@ -240,11 +240,9 @@ def export_trace(raw, directory, rank=0, clock_alignment=None, *, grouped=False)
 
 
 def write_json(events, path, rank, protocol, offset, origin, clock_alignment, grouped):
-    # In v9 the local preparation span overlaps the full remote completion span.
-    # The default upstream view has five tracks. Keep the extra detail in its own grouped track.
-    prep = 'AIV_COMBINE_PACK_BLOCK'
-    separate = grouped and any(e[3] == prep for e in events)
-    tracks = TRACKS + (('AIV_1_Local_Payload',) if separate else ())
+    # Match upstream: one PID per rank, consecutive TIDs per AI core. In v9 the local
+    # preparation span overlaps Combine, so give it a sixth track only if captured.
+    tracks = TRACKS + (('AIV_1_Local_Payload',) if any(e[3] == 'AIV_COMBINE_PACK_BLOCK' for e in events) else ())
     with path.open('w', encoding='utf-8') as out:
         # Stream JSON records: don't keep a second full list of Python event objects.
         out.write('{"traceEvents":[')
@@ -257,20 +255,14 @@ def write_json(events, path, rank, protocol, offset, origin, clock_alignment, gr
             first = False
 
         cores = N_CORE_COUNT // len(LANES)
-        if grouped:
-            for core in range(cores):
-                emit(dict(ph='M', name='process_name', pid=rank * cores + core, tid=0,
-                          args={'name': f'Rank {rank:04d} · AI Core {core:02d}'}))
         for lane in range(cores * len(tracks)):
             core, track = divmod(lane, len(tracks))
             for name, args in (('thread_name', {'name': f'group_{core:02d}_{tracks[track]}'}),
                                ('thread_sort_index', {'sort_index': lane})):
-                emit(dict(ph='M', name=name, pid=(rank * cores + core if grouped else rank), tid=lane, args=args))
+                emit(dict(ph='M', name=name, pid=rank, tid=lane, args=args))
         visible = 0
         for _, core, lane, family, index, start, end, tile, rows, details in events:
             track = _track(lane, family)
-            if family == prep:
-                track = len(TRACKS) if separate else (4 if protocol == 7 else None)
             if grouped and (family == 'KERNEL_TIMING' or family.endswith('_WAIT')):
                 continue
             if track is None:
@@ -278,7 +270,7 @@ def write_json(events, path, rank, protocol, offset, origin, clock_alignment, gr
             name = family if index < 0 else f'{family}_{index}'
             tid = core * len(tracks) + track
             duration = (end - start) / CYCLES_PER_US
-            event = dict(ph='X', name=name, cat=category(family), pid=(rank * cores + core if grouped else rank), tid=tid,
+            event = dict(ph='X', name=name, cat=category(family), pid=rank, tid=tid,
                          ts=(start + offset - origin) / CYCLES_PER_US)
             if family in ENVELOPES:
                 # 包络与实际工作重叠，用同轨标记保留区间，避免查看器再堆一层泳道。
@@ -331,13 +323,48 @@ def regroup_csv(path, out_dir):
                       versions.pop(), 0, min(e[5] for e in events), None, True)
 
 
+def flatten_rank_json(path, out_dir):
+    """Regroup a previously exported single-rank JSON without changing its clock alignment."""
+    dest = out_dir / path.name
+    if dest.resolve() == path.resolve():
+        raise ValueError('Choose a different output directory to keep the input JSON')
+    with path.open(encoding='utf-8-sig') as f:
+        trace = json.load(f)
+    if 'timer_protocol' not in trace.get('metadata', {}):
+        raise ValueError('Expected a MegaMoE rank timer JSON')
+    events = trace['traceEvents']
+    pids = {e['pid'] for e in events}
+    cores = N_CORE_COUNT // len(LANES)
+    groups = {e['pid']: e['args']['name'] for e in events if e['ph'] == 'M' and e['name'] == 'process_name'}
+    if groups:
+        ranks = {pid // cores for pid in pids}
+        if len(ranks) != 1 or pids != groups.keys() or any(
+                name != f'Rank {pid // cores:04d} · AI Core {pid % cores:02d}' for pid, name in groups.items()):
+            raise ValueError('Expected the per-core groups of a single MegaMoE rank')
+        rank = ranks.pop()
+        # The old exporter already numbered the threads consecutively across this rank.
+        trace['traceEvents'] = [e for e in events if not (e['ph'] == 'M' and e['name'] == 'process_name')]
+        for e in trace['traceEvents']:
+            e['pid'] = rank
+    elif len(pids) != 1:
+        raise ValueError('Expected a single MegaMoE rank')
+    out_dir.mkdir(exist_ok=True, parents=True)
+    with dest.open('w', encoding='utf-8') as f:
+        json.dump(trace, f, separators=(',', ':'))
+        f.write('\n')
+    return dest
+
+
 def main():
-    parser = argparse.ArgumentParser(description='Decode a little-endian int64 timer buffer without an NPU')
-    parser.add_argument('raw', type=Path, help='raw snapshot, e.g. timer.cpu().numpy().tofile(path)')
+    parser = argparse.ArgumentParser(description='Export or regroup a MegaMoE rank trace without an NPU')
+    parser.add_argument('raw', type=Path, help='little-endian int64 snapshot, cycle CSV or rank timer JSON')
     parser.add_argument('--out-dir', required=True, type=Path)
     parser.add_argument('--rank', default=0, type=int)
-    parser.add_argument('--grouped', action='store_true', help='group cores and hide wait tracks in the JSON view')
+    parser.add_argument('--grouped', action='store_true', help='hide KERNEL_TIMING and WAIT events in the raw snapshot JSON view')
     args = parser.parse_args()
+    if args.raw.suffix.lower() == '.json':
+        print(flatten_rank_json(args.raw, args.out_dir))
+        return
     if args.raw.suffix.lower() == '.csv':
         return regroup_csv(args.raw, args.out_dir)
     if args.raw.stat().st_size % 8:

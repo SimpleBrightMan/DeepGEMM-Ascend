@@ -211,7 +211,7 @@ Dispatch 按专家预留连续回传行，复用路由记录中的空闲位传�
 
 在 node0 的共享 checkout 运行 `bash run_ep64_fp8_combine.sh --quant-ab`。默认测试 BS256/V0、BS1024/V5，对同一输入核对 MTE、URMA 两种 transport 的 grouped/staged data、scale、最终 BF16 输出以及实际 URMA WRITE 行数。可设 `ROUTING=skew`、`COMBINE_POLICY=mte`、`ENABLE_TIMER=1`、`CLOCK_ALIGN=0`，已有本提交扩展时可用 `SKIP_BUILD=1`。
 
-Timer v9 保留 Dispatch 和 SwiGLU 的整块打点。URMA 下，`AIV_COMBINE_PACK_BLOCK` 从本核看到 GMM2 就绪计到本地 MTE3 完成，`AIV_COMBINE_BLOCK` 从实际处理首行计到本次访问的写入完成（含远端 CQ）。两个区间重叠，不能相加。每次非空访问记录 M-block、pass 和行数。原始 CSV 保留 WAIT，`--grouped` 按物理核展示并隐藏 WAIT。端到端性能以关闭 timer 的采样为准。
+Timer v9 保留 Dispatch 和 SwiGLU 的整块打点。URMA 下，`AIV_COMBINE_PACK_BLOCK` 从本核看到 GMM2 就绪计到本地 MTE3 完成，`AIV_COMBINE_BLOCK` 从实际处理首行计到本次访问的写入完成（含远端 CQ）。两个区间重叠，不能相加。每次非空访问记录 M-block、pass 和行数。原始 CSV 保留 WAIT，`--grouped` 隐藏 JSON 中的 KERNEL_TIMING 和 WAIT。端到端性能以关闭 timer 的采样为准。
 
 在希望归档结果的目录运行，脚本路径替换为实际 checkout 的绝对路径：
 
@@ -310,7 +310,13 @@ BS32 每核最多一行；BS1024 首波的 172032 对相邻候选里同源行对
 
 #### Timer v9 泳道和完成边界
 
-每个物理核组按 AIC、AIV0、AIV1 Dispatch、AIV1 SwiGLU、AIV1 Combine 顺序显示。AIC 的 WAIT 隐藏在 JSON 视图中，原始 CSV 保留等待、轮询、同步和归约事件。JSON 的 `raw_event_count`、`visible_event_count` 分别对应 CSV 总记录数和可见事件数。
+每个 rank 使用一个 PID。同一物理核的 AIC、AIV0、AIV1 Dispatch、AIV1 SwiGLU、AIV1 Combine 连续排列，轨道名前缀为 `group_00_`、`group_01_` 等。当前 rank 采到本地 payload 准备事件时，每组会在 Combine 后增加第六行 `AIV_1_Local_Payload`。AIC 的 WAIT 隐藏在 JSON 视图中，原始 CSV 保留等待、轮询、同步和归约事件。JSON 的 `raw_event_count`、`visible_event_count` 分别对应 CSV 总记录数和可见事件数。
+
+已有旧版逐核折叠的 JSON 可以直接转换，保留时钟对齐和事件时间，无需重新采集。在仓库根目录执行以下命令，然后将输出目录中的同名 JSON 拖入 Insight。
+
+```bash
+python3 deep_gemm/mega/timer.py /path/to/rank0000_timer.json --out-dir ./insight_flat
+```
 
 | AIV1 泳道 | 一条区间的范围 |
 | --- | --- |
