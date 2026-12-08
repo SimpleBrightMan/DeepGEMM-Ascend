@@ -18,7 +18,9 @@ read -ra batches <<< "${BS_LIST:-256 1024}"
 on_node() {
     local node=$1 inner cmd
     shift
-    printf -v inner '%q ' env "REPO_DIR=$repo" "PY_BIN=$python" "CANN_ENV=$cann" \
+    local -a split_env=()
+    if [[ -v DG_LL_MXFP8_SPLIT_URMA ]]; then split_env=("DG_LL_MXFP8_SPLIT_URMA=$DG_LL_MXFP8_SPLIT_URMA"); fi
+    printf -v inner '%q ' env -u DG_LL_MXFP8_SPLIT_URMA "${split_env[@]}" "REPO_DIR=$repo" "PY_BIN=$python" "CANN_ENV=$cann" \
         "BS_LIST=${batches[*]}" "ENABLE_TIMER=$timer" "SKIP_BUILD=$skip" "BASE_PORT=$port" \
         "COMBINE_POLICY=${COMBINE_POLICY:-auto}" "CLOCK_ALIGN=${CLOCK_ALIGN:-1}" "ROUTING=${ROUTING:-balanced}" bash "$self" "$@"
     if [[ $runtime == host ]]; then printf -v cmd 'bash -lc %q' "$inner"
@@ -87,14 +89,14 @@ worker() {
         chmod 644 "$tmp" && mv -f "$tmp" "$shim/bits/stl_pair.h"
         export CPLUS_INCLUDE_PATH="$shim${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
     fi
-    local staged=1 split=0
+    local staged=1
     case $phase in
         grouped) staged=0 ;; staged) step=1 ;;
-        urma_a) step=0 ;; split_a) step=1; split=1 ;;
-        split_b) step=2; split=1 ;; urma_b) step=3 ;;
+        urma_a) step=0; export DG_LL_MXFP8_SPLIT_URMA=0 ;; split_a) step=1; export DG_LL_MXFP8_SPLIT_URMA=1 ;;
+        split_b) step=2; export DG_LL_MXFP8_SPLIT_URMA=1 ;; urma_b) step=3; export DG_LL_MXFP8_SPLIT_URMA=0 ;;
         *) return 2 ;;
     esac
-    export DG_LL_MXFP8_SPLIT_URMA="$split" DG_TRANSPORT_CHECK=$([[ $phase == urma_a ]] && echo 1 || echo 0)
+    export DG_TRANSPORT_CHECK=$([[ $phase == urma_a ]] && echo 1 || echo 0)
     export DG_TRANSPORT_AB=$([[ $phase == urma_* || $phase == split_* ]] && echo 1 || echo 0)
     export MASTER_ADDR="${hosts[0]}" MASTER_PORT="$((port+step))" WORLD_SIZE=8 RANK="$node"
     export DG_HCCL_LAYER=hybrid HCCL_OP_EXPANSION_MODE=AIV HCCL_CONNECT_TIMEOUT=1200 EP_DISABLE_BARRIER_PROFILING=0
@@ -151,11 +153,12 @@ def check_pair(case, urma_rows, ranks_per_host):
     expected = expected[rank].item()
     modes = [('0', False, 0), ('1', False, 0)]
     if urma_rows is not None:
-        modes += [('0', True, 0), ('1', True, 0)]
+        modes += [('0', True, None), ('1', True, None)]
         if os.getenv('DG_TRANSPORT_AB') == '1':
             modes += [('1', True, 1), ('1', True, 0), ('1', True, 1)]
     reference = None
-    for index, (flag, via_urma, split) in enumerate(modes):
+    for index, (flag, via_urma, setting) in enumerate(modes):
+        split = int(os.getenv('DG_LL_MXFP8_SPLIT_URMA', '1')) if setting is None else setting
         poison = (0x55 + index * 17) & 255
         torch.npu.synchronize()
         dist.barrier(buf.group)
@@ -167,7 +170,8 @@ def check_pair(case, urma_rows, ranks_per_host):
         y = torch.full_like(case.y, float('nan'))
         torch.npu.synchronize()
         dist.barrier(buf.group)
-        with patch.dict(os.environ, DG_LL_COMBINE_STAGED_QUANT=flag, DG_LL_MXFP8_SPLIT_URMA=str(split)):
+        override = {} if setting is None else {'DG_LL_MXFP8_SPLIT_URMA': str(setting)}
+        with patch.dict(os.environ, DG_LL_COMBINE_STAGED_QUANT=flag, **override):
             case.run_fused(out=y, low_latency=True, combine_urma=via_urma)
         torch.npu.synchronize()
         dist.barrier(buf.group)
@@ -247,6 +251,17 @@ def test(local_rank, directory, timed, routing, batches):
             path = directory / f'case{idx:03d}_bs{bs}_shared1'
             path.mkdir(exist_ok=True)
             stats = benchmark(case, skip_baseline_timing=True, low_latency=True, sample_csv=path/f'rank{rank:04d}_msprof.csv')
+            if policy.combine_urma:
+                # Read the specialization used by the measured launch, outside the timed region.
+                h = case.buffer.hidden
+                expected = 4096 if int(os.getenv('DG_LL_MXFP8_SPLIT_URMA', '1')) else h + h//32
+                widths = base.handle._mx_urma_stats[urma_rows.numel():]
+                wrong = (widths != expected).any().long()
+                dist.all_reduce(wrong, group=group)
+                if wrong.item():
+                    raise RuntimeError(f'BS{bs}: measured URMA WRITE width differs from {expected} B; check build and worker environment')
+                if rank == 0:
+                    print(f'BS{bs} measured MXFP8: URMA={expected} B MTE_tail={h+h//32-expected} B per remote row', flush=True)
             if local_rank == 0:
                 # The upstream HBM/Comm estimates assume a BF16 return row.
                 print(f"BS{bs} {stats.partition(' | HBM ')[0]}", flush=True)
@@ -387,8 +402,14 @@ for bs in batches:
         a, b = (rows.get((s, 'True')) for s in ('0', '1'))
         if a is None or a != b or a <= 0:
             raise ValueError(f'Incomplete URMA validation log for BS{bs}: {rows}')
+        widths = re.findall(rf'^BS{bs} measured MXFP8: URMA=(\d+) B MTE_tail=(\d+) B per remote row$', log, re.M)
+        if len(widths) != 1:
+            raise ValueError(f'Missing measured MXFP8 transport for BS{bs}')
+        head, tail = map(int, widths[0])
+        if (head, tail) not in ((4096, 1184), (5280, 0)):
+            raise ValueError(f'BS{bs}: unexpected reported MXFP8 widths {head}/{tail}')
         print(f'BS{bs} {backends[str(bs)]}: MTE/URMA data, scales and final output matched; '
-              f'{a} WRITEs, {a * 5280} payload bytes per URMA launch (64 ranks).')
+              f'{a} WRITEs, URMA_payload={a*head} B, peer_MTE_tail={a*tail} B.')
     else:
         print(f'BS{bs}: grouped/staged MTE data, scales and final output matched.')
 print('All times in us. Kernel percentiles use the slowest of 64 ranks per iteration (30 launches).')

@@ -83,7 +83,7 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
         }
     }
     const bool split_urma = args.urma_channels != nullptr and wire_format != "BFloat16" and
-                            read_switch("DG_LL_MXFP8_SPLIT_URMA", false);
+                            read_switch("DG_LL_MXFP8_SPLIT_URMA", config.hidden == 5120);
     DJ_HOST_ASSERT(not split_urma or config.hidden == 5120, "split URMA requires H=5120");
     const auto sender_args = (interleave_rows or grouped_quant or split_urma)
         ? std::format(", {}, {}, {}, {}", interleave_rows, grouped_quant, staged_quant, split_urma) : "";

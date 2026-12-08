@@ -44,3 +44,24 @@ class TransportReportTests(unittest.TestCase):
                 log.write_text(log.read_text().replace('11840','1184'))
                 with contextlib.redirect_stdout(out), self.assertRaisesRegex(ValueError,'Missing verified'):
                     exec(compile(report,'report','exec'), {})
+
+
+    def test_quant_ab_reports_measured_transport(self):
+        script = Path(__file__).resolve().parents[1] / 'run_ep64_fp8_combine.sh'
+        _, report = re.findall("<<'PY'\n(.*?)\nPY\n", script.read_text(encoding='utf8'), re.S)
+        runner = ModuleType('run_megamoe_ep64')
+        runner.verify = lambda *args: None
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, run_megamoe_ep64=runner):
+            root = Path(tmp)
+            for mode in ('grouped', 'staged'):
+                (root/mode).mkdir()
+                (root/mode/'rank_max_percentiles.csv').write_text('tokens_per_rank,p50_us,p95_us\n256,100,100\n')
+            checks = ''.join(f'BS256 staged={st} urma={u} matches grouped MTE on 64 ranks; URMA WRITEs={n}\n'
+                             for st in (0, 1) for u,n in [(False, 0), (True, 10)])
+            for head, tail in [(4096, 1184), (5280, 0)]:
+                (root/'grouped/node0_fixture.log').write_text(
+                    f'BS256 combine backend=v0\nBS256 measured MXFP8: URMA={head} B MTE_tail={tail} B per remote row\n'+checks)
+                out = io.StringIO()
+                with patch.object(sys, 'argv', ['report', tmp, '0', '256']), contextlib.redirect_stdout(out):
+                    exec(compile(report, 'report', 'exec'), {})
+                self.assertIn(f'URMA_payload={10*head} B, peer_MTE_tail={10*tail} B', out.getvalue())

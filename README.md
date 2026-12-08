@@ -203,10 +203,10 @@ Mixed M-block 的路由会进入 V5 内的固定 M-block 分段路径。
 
 | 模式 | 跨机 URMA 数据 WRITE | 跨机 MTE 数据 | 同机行及纯 MTE 模式 |
 | --- | ---: | ---: | --- |
-| `DG_LL_MXFP8_SPLIT_URMA=0`（默认） | 5280 B | 0 | MTE 一次写 5280 B |
-| `DG_LL_MXFP8_SPLIT_URMA=1`（H=5120） | 4096 B | 1184 B | 同上 |
+| `DG_LL_MXFP8_SPLIT_URMA=0`（显式关闭分流） | 5280 B | 0 | MTE 一次写 5280 B |
+| `DG_LL_MXFP8_SPLIT_URMA=1`（H=5120 默认） | 4096 B | 1184 B | 同上 |
 
-开关须在所有 rank 一致设置。在远端一行的两个相邻区间落位：URMA 负责前 4096 个数据字节，MTE 从偏移 4096 处写余下 1024 B data 和 160 B scale。Reduce 按原 Top-K 映射读取已经连续的行，在 UB 内反量化并累加，无单独 GM 重排。上述数字均为指令请求的有效载荷，物理包数、协议头和链路流量需要用硬件计数器测量。
+不指定精度时通用 API 仍使用 BF16。选择 MXFP8 后，H=5120 的远端 URMA 默认分流；其他 H 未设置开关时沿用整行 WRITE。纯 MTE 路径不变。显式覆盖传输开关时须在所有 rank 一致设置。在远端一行的两个相邻区间落位：URMA 负责前 4096 个数据字节，MTE 从偏移 4096 处写余下 1024 B data 和 160 B scale。Reduce 按原 Top-K 映射读取已经连续的行，在 UB 内反量化并累加，无单独 GM 重排。上述数字均为指令请求的有效载荷，物理包数、协议头和链路流量需要用硬件计数器测量。
 
 #19 的 BF16 哨兵是提前写入接收槽的 `0xFFFF`，会被收到的 BF16 数据覆盖，不是行内新增的网络字段。MXFP8 不以 payload 的位型判断是否到齐。两组 MXFP8 使用相同的独立就绪控制：每个 (bank, token, topk) 槽有一份 64 位 epoch，按 32 B 间隔布置供二维探测。AIV1 记录尚未发布的目的行，在相关 CQ 退休且本核 MTE3 完成后发布 epoch。每核最多暂存 128 个行号，满时需提交并完成该批。收端先核对本轮 epoch 才允许加载，避免把旧 bank 或只到了一半的行送给 Reduce。此设计增加行号记录、就绪通知和可能的批次等待；BF16 继续走 #19 原始哨兵和推测读取路径。两组 MXFP8 的有效载荷统计都不含这些控制流量。
 
@@ -216,7 +216,7 @@ Mixed M-block 的路由会进入 V5 内的固定 M-block 分段路径。
 SKIP_BUILD=0 ENABLE_TIMER=0 BS_LIST="256 1024" bash run_ep64_fp8_combine.sh --transport-ab
 ```
 
-固定 staged 量化，按“纯 URMA、分流、分流、纯 URMA”顺序运行，使用四个连续端口。先用相同输入逐字节比较纯 MTE、纯 URMA 和分流的 data、scale、输出、接收行尾部保护区及路由 epoch；核对每核实际 WRITE 数和设备特化的 WRITE 字节数。报告按每轮 64 rank 最大 kernel 耗时，在各模式 60 个无 timer 样本上给出 P50/P95、分流减纯 URMA 的差值，以及正反次序各自的差值。所有性能数字都需同机实测。若需要基于同一输入对照 grouped/staged，仍用 `--quant-ab`。已有本版本扩展时可设 `SKIP_BUILD=1`。
+固定 staged 量化，按“纯 URMA、分流、分流、纯 URMA”顺序运行，使用四个连续端口。先用相同输入逐字节比较纯 MTE、纯 URMA 和分流的 data、scale、输出、接收行尾部保护区及路由 epoch；核对每核实际 WRITE 数和设备特化的 WRITE 字节数。报告按每轮 64 rank 最大 kernel 耗时，在各模式 60 个无 timer 样本上给出 P50/P95、分流减纯 URMA 的差值，以及正反次序各自的差值。所有性能数字都需同机实测。若需要基于同一输入对照 grouped/staged，仍用 `--quant-ab`，它沿用默认分流，可显式设 `DG_LL_MXFP8_SPLIT_URMA=0` 对照纯 URMA。日志中的 `measured MXFP8: URMA=4096 B MTE_tail=1184 B` 表示计时轮的设备 WRITE 宽度已核实。已有本版本扩展时可设 `SKIP_BUILD=1`。
 
 Timer v11 为每个活跃核的 Dispatch、SwiGLU、Combine 各画一条跨度和实际下发点。设备打点不新增 CQ 轮询、doorbell 或流水同步。设置 `ENABLE_TIMER=1` 时，根目录脚本对相同输入分别采集关闭和打开 timer 的 30 轮融合 kernel PMU 耗时，报告逐轮取 64 rank 最大值后的 P50/P95 及两者差值。v11 按当前轮次的计数及固定事件掩码解码，重复采样不再逐轮清零整块 timer buffer。
 
