@@ -1,8 +1,8 @@
 #pragma once
 
 namespace AscendTimer {
-// v9: Combine block issue instants plus one owner completion cycle.
-constexpr int TIMER_PROTOCOL_VERSION = 9;
+// v10: Dispatch and Combine block issue instants plus one completion cycle per owner.
+constexpr int TIMER_PROTOCOL_VERSION = 10;
 enum FixedTiming {
     KERNEL_TIMING_IDX,
     AIV_METADATA,
@@ -42,6 +42,9 @@ constexpr int COUNTERS_PER_CORE =
     ((FIXED_TIMING_COUNT + DYNAMIC_TYPE_COUNT_ENUM * MAX_DYNAMIC_ITER) * 2 + 15) / 16 * 16;
 constexpr int N_TIMING_COUNTER = COUNTERS_PER_CORE * N_CORE_COUNT;
 constexpr int DYNAMIC_ITER_PER_CORE = (DYNAMIC_TYPE_COUNT_ENUM + 15) / 16 * 16;
+// Reserve a padding word after the per-family counts; the v8/v9 buffer size stays unchanged.
+constexpr int DISPATCH_END_INDEX = DYNAMIC_ITER_PER_CORE - 1;
+static_assert(DISPATCH_END_INDEX >= DYNAMIC_TYPE_COUNT_ENUM);
 constexpr int N_TIMING_COUNT_END = N_TIMING_COUNTER + N_CORE_COUNT * DYNAMIC_ITER_PER_CORE;
 constexpr int MAX_TAGGED_ITER = 256;
 constexpr int TAG_FAMILY_COUNT = 3;

@@ -9,7 +9,7 @@ import sys
 
 
 # Keep in sync with include/deep_gemm/mega_moe_timer.hpp.
-TIMER_PROTOCOL_VERSION = 9
+TIMER_PROTOCOL_VERSION = 10
 FIXED_NAMES = [
     'KERNEL_TIMING', 'AIV_METADATA', 'AIC_METADATA_WAIT', 'AIC_END_SYNC',
     'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC', 'AIV_FINAL_REDUCE_POLL',
@@ -96,7 +96,7 @@ def _decode(raw, rank):
         raise ValueError(f'rank {rank}: expected {V4_BUFFER_SIZE} or {TOTAL_BUFFER_SIZE} int64 values, got {len(raw)}')
     legacy = len(raw) == V4_BUFFER_SIZE
     protocol = 4 if legacy else int(raw[VERSION_OFFSET])
-    if not legacy and protocol not in (8, TIMER_PROTOCOL_VERSION):
+    if not legacy and protocol not in (8, 9, TIMER_PROTOCOL_VERSION):
         raise ValueError(f'rank {rank}: unsupported timer version {protocol}')
     dynamic = DYNAMIC_NAMES_V4 if legacy else DYNAMIC_NAMES
     tags = TAG_FAMILIES_V4 if legacy else TAG_FAMILIES
@@ -159,22 +159,28 @@ def _decode(raw, rank):
             offset = len(FIXED_NAMES) + event_type * MAX_DYNAMIC_ITER
             for index in range(count):
                 record(family, index, offset + index)
-        if protocol == 9 and lane_idx == 2:
-            markers = []
-            for pos in range(lane_events, len(events)):
-                event = events[pos]
-                if event[3] == 'AIV_COMBINE_BLOCK':
-                    if event[5] != event[6]:
-                        raise ValueError('invalid Combine issue instant')
-                    event[9].pop('completion')
-                    events[pos] = (*event[:3], 'AIV_COMBINE_BLOCK_ISSUE', *event[4:])
-                    markers.append(event[5])
-            end = int(raw[base + VERSION_OFFSET - 1])
-            if markers:
-                if not first <= min(markers) <= max(markers) <= end <= last:
-                    raise ValueError('invalid Combine completion cycle')
-                events.append((rank, core, 'AIV1', 'AIV_COMBINE', -1, min(markers), end, None, None, {}))
-            # With no markers the unused end slot may belong to a previous launch.
+        if protocol >= 9 and lane_idx == 2:
+            endpoints = {'AIV_COMBINE': base + VERSION_OFFSET - 1}
+            if protocol >= 10:
+                endpoints['AIV_DISPATCH'] = count_base + DYNAMIC_ITER_PER_CORE - 1
+            envelopes = []
+            for family, slot in endpoints.items():
+                starts = []
+                for pos in range(lane_events, len(events)):
+                    e = events[pos]
+                    if e[3] == family + '_BLOCK':
+                        if e[5] != e[6]:
+                            raise ValueError(f'invalid {family} issue instant')
+                        e[9].pop('completion', None)
+                        events[pos] = (*e[:3], family + '_BLOCK_ISSUE', *e[4:])
+                        starts.append(e[5])
+                if starts:
+                    end = int(raw[slot])
+                    if not first <= min(starts) <= max(starts) <= end <= last:
+                        raise ValueError(f'invalid {family} completion cycle')
+                    envelopes.append((rank, core, 'AIV1', family, -1, min(starts), end, None, None, {}))
+            # Emit each named complete event before its same-track issue markers.
+            events[lane_events:lane_events] = envelopes
     return protocol, events
 
 
@@ -188,6 +194,8 @@ def _track(lane, family):
         return None if family.endswith('_WAIT') else 0
     if lane == 'AIV0':
         return 1
+    if family in ('AIV_DISPATCH_BLOCK_ISSUE', 'AIV_DISPATCH'):
+        return 2
     if family in ('AIV_COMBINE_BLOCK_ISSUE', 'AIV_COMBINE'):
         return 4
     return WORK_TRACK.get(_REPLACEMENTS.get(family, family))
@@ -230,7 +238,7 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
             duration = (end - start) / CYCLES_PER_US
             event = dict(ph='X', name=name, cat=category(family), pid=rank, tid=tid,
                          ts=(start + offset - origin) / CYCLES_PER_US)
-            if family == 'AIV_COMBINE_BLOCK_ISSUE':
+            if family in ('AIV_COMBINE_BLOCK_ISSUE', 'AIV_DISPATCH_BLOCK_ISSUE'):
                 event.update(ph='i', s='t')
             elif family in ENVELOPES:
                 # 包络与实际工作重叠，用同轨标记保留区间，避免查看器再堆一层泳道。

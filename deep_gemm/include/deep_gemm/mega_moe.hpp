@@ -979,7 +979,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     // Spans can cross scheduler turns. Only the final store of the unit needs a fence.
     int64_t dispatch_start = 0, swiglu_start = 0, combine_start = 0;
     uint32_t dispatch_rows = 0, dispatch_pairs = 0, combine_rows = 0;
-    bool combine_active = false;
+    bool dispatch_active = false, combine_active = false;
     const auto mark_combine_issue = [&]() __aicore__ {
         if constexpr (kTimer) {
             if (combine_rows++ == 0)
@@ -1077,15 +1077,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if constexpr (kLowLatency) {
                 const auto metadata_ptr = kWorkspace.fast_src_metadata.get_ptr(buffer,
                     kConfig.get_src_metadata_idx(pull.expert.local_expert_idx, src_rank_idx, src_slot_idx, layout::kNumFastSrcSlotsPerExpert));
-                const auto trace = timer.begin(AIV_DISPATCH_WAIT);
                 comm::wait_until([&]() __aicore__ {
                     if (((token_metadata = asc_load_dev(metadata_ptr)) & layout::kRecordArrivalBit) != 0)
                         return true;
                     comm::backoff();
                     return false;
                 }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
-                timer.finish(AIV_DISPATCH_WAIT, trace);
-                timer.annotate(AIV_DISPATCH_WAIT, trace, pull.pool_block_idx);
                 asc_store_dev(metadata_ptr, uint64_t{0});
                 token_metadata &= ~uint64_t{layout::kRecordArrivalBit};
 
@@ -1169,14 +1166,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
         if (pull.m_idx_in_block >= pull.valid_m) {
             if (not kConfig.pod_union_fixed_m or not v4_mixed or v4_pass == 1) {
-                const auto trace = timer.begin(AIV_DISPATCH_SYNC);
                 publish_block_progress(layout::kDispatched, num_shared_m_blocks + pull.pool_block_idx);
-                timer.finish(AIV_DISPATCH_SYNC, trace);
-                timer.annotate(AIV_DISPATCH_SYNC, trace, pull.pool_block_idx);
             }
             if constexpr (kTimer) {
                 if (dispatch_rows != 0) {
-                    wait_for_stores();
+                    dispatch_active = true;
                     timer.complete(AIV_DISPATCH_BLOCK, dispatch_start, pull.pool_block_idx, dispatch_rows,
                                    0, v4_mixed ? v4_pass : 0, dispatch_pairs);
                     dispatch_rows = dispatch_pairs = 0;
@@ -1184,6 +1178,18 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             }
             ++ pull.pool_block_idx;
             pull.m_idx_in_block = core_idx;
+        }
+    };
+
+    const auto finish_dispatch_trace = [&]() __aicore__ {
+        if constexpr (kTimer) {
+            // A mixed final segment revisits the same M-blocks in pass 1.
+            if (dispatch_active and metadata_ready and pull.pool_block_idx == num_routed_m_blocks and
+                (not kConfig.pod_union_fixed_m or not v4_mixed or v4_pass != 0)) {
+                wait_for_stores();
+                timer.end_dispatch();
+                dispatch_active = false;
+            }
         }
     };
 
@@ -1596,6 +1602,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         const bool pull_finished = phase0_released and metadata_ready and pull.pool_block_idx == num_routed_m_blocks;
         if (pull_finished and (epi.phase == sched::BlockPhase::kDone or (kLowLatency and epi.phase == sched::BlockPhase::kSharedLinear2)) and
             (kLowLatency or published_prefix == ~uint64_t{0}) and push.pool_block_idx == num_routed_m_blocks) {
+            if constexpr (kTimer) finish_dispatch_trace();
             close_sched_poll();
             return true;
         }
@@ -1605,6 +1612,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if ((metadata_ready and pull.pool_block_idx < pull_limit) or
             (not kConfig.pod_union_phases and not kConfig.pod_union_fixed_m and not metadata_ready and kLowLatency and pull.pool_block_idx < num_first_wave_blocks))
             advance_dispatch_pull();
+        if constexpr (kTimer) finish_dispatch_trace();
         // D1 的最后一笔 pull 提交后立刻冻结 C1，先排空再进入 D2。
         if (metadata_ready and push.pool_block_idx < push_limit and
             (not lag_enabled or lag_phase != layout::PodLagPhase::kD1 or pull.pool_block_idx < lag_split))
