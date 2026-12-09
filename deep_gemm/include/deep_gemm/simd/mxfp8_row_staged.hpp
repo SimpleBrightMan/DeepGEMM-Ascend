@@ -4,17 +4,43 @@
 
 namespace deep_gemm::mega_moe {
 
+__simd_callee__ inline void store_quant_256(vector_bfloat16_t even, vector_bfloat16_t odd, vector_bfloat16_t factor,
+                                            __ubuf__ uint8_t* dst) {
+    const auto all16 = asc_create_mask_b16(PAT_ALL);
+    const auto all32 = asc_create_mask_b32(PAT_ALL);
+    const auto all8 = asc_create_mask_b8(PAT_ALL);
+    asc_mul(even, even, factor, all16);
+    asc_mul(odd, odd, factor, all16);
+    asc_max_scalar(even, even, static_cast<bfloat16_t>(-448.0f), all16);
+    asc_min_scalar(even, even, static_cast<bfloat16_t>(448.0f), all16);
+    asc_max_scalar(odd, odd, static_cast<bfloat16_t>(-448.0f), all16);
+    asc_min_scalar(odd, odd, static_cast<bfloat16_t>(448.0f), all16);
+    vector_float values[4];
+    asc_bfloat162float(values[0], even, all16, ASC_POSITION_EVEN);
+    asc_bfloat162float(values[1], odd, all16, ASC_POSITION_EVEN);
+    asc_bfloat162float(values[2], even, all16, ASC_POSITION_ODD);
+    asc_bfloat162float(values[3], odd, all16, ASC_POSITION_ODD);
+    vector_fp8_e4m3fn_t q[4];
+    asc_float2e4m3_rn_sat(q[0], values[0], all32, ASC_DISPERSE_FIRST_QUARTER);
+    asc_float2e4m3_rn_sat(q[1], values[1], all32, ASC_DISPERSE_SECOND_QUARTER);
+    asc_float2e4m3_rn_sat(q[2], values[2], all32, ASC_DISPERSE_THIRD_QUARTER);
+    asc_float2e4m3_rn_sat(q[3], values[3], all32, ASC_DISPERSE_FOURTH_QUARTER);
+    vector_uint8_t lo, hi;
+    asc_or(lo, reinterpret_cast<vector_uint8_t&>(q[0]), reinterpret_cast<vector_uint8_t&>(q[1]), all8);
+    asc_or(hi, reinterpret_cast<vector_uint8_t&>(q[2]), reinterpret_cast<vector_uint8_t&>(q[3]), all8);
+    asc_or(lo, lo, hi, all8);
+    asc_storealign(dst, lo, all8);
+}
+
 // Each load deinterleaves 256 BF16 inputs. Pairwise max plus datablock max
 // reduces exactly eight adjacent MX32 groups. Reuse the 256-byte scale
 // scratch first for group maxima, then for their BF16 reciprocal powers of two.
-template <uint32_t Channels>
+template <uint32_t Channels, bool kUnroll>
 __simd_callee__ inline void quant_slab(__ubuf__ bfloat16_t* src, __ubuf__ uint8_t* dst,
                                       __ubuf__ uint8_t* final_scales, __ubuf__ uint16_t* scratch) {
     constexpr uint32_t groups = Channels / 32;
     static_assert(Channels % 256 == 0 && groups <= 128);
     const auto all16 = asc_create_mask_b16(PAT_ALL);
-    const auto all32 = asc_create_mask_b32(PAT_ALL);
-    const auto all8 = asc_create_mask_b8(PAT_ALL);
     uint32_t count = groups;
     const auto active = asc_update_mask_b16(count);
     vector_uint16_t exponent, bias, zero, nan_scale, nan_recip;
@@ -50,31 +76,18 @@ __simd_callee__ inline void quant_slab(__ubuf__ bfloat16_t* src, __ubuf__ uint8_
     asc_mem_bar(VST_VLD);
 
     auto read = scratch;
-    for (uint16_t i = 0; i < Channels / 256; ++i) {
-        vector_bfloat16_t even, odd, factor;
-        asc_loadalign_deintlv(even, odd, src + i * 256);
-        asc_loadalign_brc_elem2datablock_postupdate(reinterpret_cast<vector_uint16_t&>(factor), read, 8);
-        asc_mul(even, even, factor, all16);
-        asc_mul(odd, odd, factor, all16);
-        asc_max_scalar(even, even, static_cast<bfloat16_t>(-448.0f), all16);
-        asc_min_scalar(even, even, static_cast<bfloat16_t>(448.0f), all16);
-        asc_max_scalar(odd, odd, static_cast<bfloat16_t>(-448.0f), all16);
-        asc_min_scalar(odd, odd, static_cast<bfloat16_t>(448.0f), all16);
-        vector_float values[4];
-        asc_bfloat162float(values[0], even, all16, ASC_POSITION_EVEN);
-        asc_bfloat162float(values[1], odd, all16, ASC_POSITION_EVEN);
-        asc_bfloat162float(values[2], even, all16, ASC_POSITION_ODD);
-        asc_bfloat162float(values[3], odd, all16, ASC_POSITION_ODD);
-        vector_fp8_e4m3fn_t q[4];
-        asc_float2e4m3_rn_sat(q[0], values[0], all32, ASC_DISPERSE_FIRST_QUARTER);
-        asc_float2e4m3_rn_sat(q[1], values[1], all32, ASC_DISPERSE_SECOND_QUARTER);
-        asc_float2e4m3_rn_sat(q[2], values[2], all32, ASC_DISPERSE_THIRD_QUARTER);
-        asc_float2e4m3_rn_sat(q[3], values[3], all32, ASC_DISPERSE_FOURTH_QUARTER);
-        vector_uint8_t lo, hi;
-        asc_or(lo, reinterpret_cast<vector_uint8_t&>(q[0]), reinterpret_cast<vector_uint8_t&>(q[1]), all8);
-        asc_or(hi, reinterpret_cast<vector_uint8_t&>(q[2]), reinterpret_cast<vector_uint8_t&>(q[3]), all8);
-        asc_or(lo, lo, hi, all8);
-        asc_storealign(dst + i * 256, lo, all8);
+    constexpr uint16_t batch = kUnroll ? 4 : 1;
+    static_assert((Channels / 256) % batch == 0);
+    for (uint16_t i = 0; i < Channels / 256; i += batch) {
+        vector_bfloat16_t even[batch], odd[batch], factor[batch];
+        #pragma unroll
+        for (uint16_t j = 0; j < batch; ++j) {
+            asc_loadalign_deintlv(even[j], odd[j], src + (i + j) * 256);
+            asc_loadalign_brc_elem2datablock_postupdate(reinterpret_cast<vector_uint16_t&>(factor[j]), read, 8);
+        }
+        #pragma unroll
+        for (uint16_t j = 0; j < batch; ++j)
+            store_quant_256(even[j], odd[j], factor[j], dst + (i + j) * 256);
     }
     // For the first slab final_scales overlaps the BF16 input. All its loads
     // must retire before the codes go to their final wire address.
@@ -82,10 +95,11 @@ __simd_callee__ inline void quant_slab(__ubuf__ bfloat16_t* src, __ubuf__ uint8_
     asc_storealign_pack(reinterpret_cast<__ubuf__ uint16_t*>(final_scales), codes, active);
 }
 
+template <bool kUnroll = false>
 __simd_vf__ inline void vf_quantize_staged(__ubuf__ bfloat16_t* x, __ubuf__ uint8_t* out, __ubuf__ uint8_t* tmp) {
     auto scratch = reinterpret_cast<__ubuf__ uint16_t*>(tmp);
-    quant_slab<4096>(x, out, out + 5120, scratch);
-    quant_slab<1024>(x + 4096, out + 4096, out + 5120 + 128, scratch);
+    quant_slab<4096, kUnroll>(x, out, out + 5120, scratch);
+    quant_slab<1024, kUnroll>(x + 4096, out + 4096, out + 5120 + 128, scratch);
 }
 
 } // namespace deep_gemm::mega_moe

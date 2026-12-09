@@ -75,7 +75,7 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
         grouped_quant = config.hidden % (4 * mega_moe::layout::kCombineMxGroup) == 0 and
                         read_switch("DG_LL_COMBINE_GROUPED_QUANT", optimize_send);
         if (wire_format == "MxFp8Optimized" and config.hidden == 5120) {
-            staged_quant = grouped_quant and read_switch("DG_LL_COMBINE_STAGED_QUANT", false);
+            staged_quant = grouped_quant and read_switch("DG_LL_COMBINE_STAGED_QUANT", true);
             interleave_rows = optimize_send and args.urma_channels == nullptr and
                               config.pod_union_sync == mega_moe::layout::PodUnionSync::kOff and config.num_ranks == 64 and args.num_tokens == 256 and
                               config.num_max_tokens_per_rank == 256 and config.num_topk == 6 and config.num_experts == 384 and
@@ -85,8 +85,16 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     const bool split_urma = args.urma_channels != nullptr and wire_format != "BFloat16" and
                             read_switch("DG_LL_MXFP8_SPLIT_URMA", config.hidden == 5120);
     DJ_HOST_ASSERT(not split_urma or config.hidden == 5120, "split URMA requires H=5120");
-    const auto sender_args = (interleave_rows or grouped_quant or split_urma)
-        ? std::format(", {}, {}, {}, {}", interleave_rows, grouped_quant, staged_quant, split_urma) : "";
+    const bool unroll_quant = staged_quant and read_switch("DG_LL_COMBINE_UNROLL_QUANT", true);
+    const bool journal_supported = args.urma_channels != nullptr and wire_format == "MxFp8Optimized" and
+                                   config.hidden == 5120 and config.num_topk == 6 and config.num_shared_experts == 1 and
+                                   args.rms_weight == nullptr and args.y.scalar_type() == torch::kBFloat16;
+    const bool pipeline_epochs = staged_quant and split_urma and config.num_ranks >= 16 and
+                                 (args.num_tokens == 256 or args.num_tokens == 1024);
+    const bool early_epoch = journal_supported and read_switch("DG_LL_COMBINE_EARLY_EPOCH", pipeline_epochs);
+    const bool ub_journal = journal_supported and read_switch("DG_LL_COMBINE_UB_JOURNAL", pipeline_epochs);
+    const auto sender_args = (interleave_rows or grouped_quant or split_urma or early_epoch or ub_journal)
+        ? std::format(", {}, {}, {}, {}, {}, {}, {}", interleave_rows, grouped_quant, staged_quant, split_urma, unroll_quant, early_epoch, ub_journal) : "";
     const auto code = std::format(R"(
 #define DEEP_GEMM_COMBINE_URMA {}
 #include <deep_gemm/mega_moe.hpp>

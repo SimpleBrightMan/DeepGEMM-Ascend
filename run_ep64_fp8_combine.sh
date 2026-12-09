@@ -18,9 +18,13 @@ read -ra batches <<< "${BS_LIST:-256 1024}"
 on_node() {
     local node=$1 inner cmd
     shift
-    local -a split_env=()
-    if [[ -v DG_LL_MXFP8_SPLIT_URMA ]]; then split_env=("DG_LL_MXFP8_SPLIT_URMA=$DG_LL_MXFP8_SPLIT_URMA"); fi
-    printf -v inner '%q ' env -u DG_LL_MXFP8_SPLIT_URMA "${split_env[@]}" "REPO_DIR=$repo" "PY_BIN=$python" "CANN_ENV=$cann" \
+    local key
+    local -a overrides=() unset_args=()
+    for key in DG_LL_MXFP8_SPLIT_URMA DG_LL_COMBINE_UNROLL_QUANT DG_LL_COMBINE_EARLY_EPOCH DG_LL_COMBINE_UB_JOURNAL; do
+        unset_args+=(-u "$key")
+        if [[ -v $key ]]; then overrides+=("$key=${!key}"); fi
+    done
+    printf -v inner '%q ' env "${unset_args[@]}" "${overrides[@]}" "REPO_DIR=$repo" "PY_BIN=$python" "CANN_ENV=$cann" \
         "BS_LIST=${batches[*]}" "ENABLE_TIMER=$timer" "SKIP_BUILD=$skip" "BASE_PORT=$port" \
         "COMBINE_POLICY=${COMBINE_POLICY:-auto}" "CLOCK_ALIGN=${CLOCK_ALIGN:-1}" "ROUTING=${ROUTING:-balanced}" bash "$self" "$@"
     if [[ $runtime == host ]]; then printf -v cmd 'bash -lc %q' "$inner"
@@ -73,7 +77,7 @@ prepare() {
     fi
     local ext
     ext=$("$python" -c 'from pathlib import Path; import deep_gemm; p=Path(deep_gemm._C.__file__).resolve(); assert p.parent==Path.cwd()/"deep_gemm",p; print(p)')
-    if ! "$python" -c 'import deep_gemm; assert hasattr(deep_gemm._C, "_mx_trace_layout") and hasattr(deep_gemm._C.SymmBuffer, "_mx_urma_stats")' || ! LC_ALL=C grep -aFqs DG_LL_COMBINE_STAGED_QUANT "$ext" || LC_ALL=C grep -aEqs "DG_LL_COMBINE_SEND_REPLAY|DG_LL_COMBINE_PROFILE_SYNC" "$ext"; then
+    if ! "$python" -c 'import deep_gemm; assert hasattr(deep_gemm._C, "_mx_trace_layout") and hasattr(deep_gemm._C.SymmBuffer, "_mx_urma_stats")' || ! LC_ALL=C grep -aFqs DG_LL_COMBINE_UNROLL_QUANT "$ext" || LC_ALL=C grep -aEqs "DG_LL_COMBINE_SEND_REPLAY|DG_LL_COMBINE_PROFILE_SYNC" "$ext"; then
         echo "Use SKIP_BUILD=0 to build the single-token timer v11 extension in $repo" >&2
         return 1
     fi

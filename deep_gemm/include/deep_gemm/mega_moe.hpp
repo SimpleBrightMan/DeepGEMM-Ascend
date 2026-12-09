@@ -1377,7 +1377,8 @@ constexpr uint32_t kCombineWqeRows = 64;
 // AIV1: epilogue, dispatch, and combine
 template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, CombineWireFormat kWireFormat,
           typename rmsnorm_type, bool kTimer, bool kInterleaveRows = false, bool kGroupedQuant = kInterleaveRows,
-          bool kStagedQuant = false, bool kSplitUrma = false>
+          bool kStagedQuant = false, bool kSplitUrma = false,
+          bool kUnrollQuant = false, bool kEarlyEpoch = false, bool kUbJournal = false>
 __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                           uint32_t num_tokens, uint32_t rank_idx,
                                           uint64_t current_epoch, uint32_t prev_tokens,
@@ -1473,22 +1474,47 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     const auto routed_output = kWorkspace.routed.output.get_ptr(buffer);
     auto journal = kWorkspace.mx_journal.get_ptr(buffer, core_idx * kWorkspace.kMxJournalRows);
-    uint32_t pending_rows = 0;
+    constexpr uint32_t kJournalAddr = kCombineScaleScratchAddr - kWorkspace.kMxJournalRows * sizeof(uint64_t);
+    constexpr ub_ptr<uint64_t> ub_journal(1, kWorkspace.kMxJournalRows, kJournalAddr);
+    if constexpr (kUbJournal) {
+        static_assert(kInplacePush && !kRMSNorm && std::is_same_v<rmsnorm_type, bfloat16_t>);
+        constexpr uint32_t base = combine_sentinel_base_addr<kWorkspace>();
+        constexpr auto slots = make_reduce_buffer<kWorkspace, false, rmsnorm_type, true>(base, kCombineScaleScratchAddr);
+        static_assert(slots.offset(final_reduce_stages<kWorkspace, true, rmsnorm_type, kWireFormat>()) <= kJournalAddr);
+        static_assert(ub_push_token.offset(num_push_stages) <= kJournalAddr);
+    }
+    uint32_t pending_rows = 0, published_rows = 0;
+    uint32_t checkpoint_rows = 0, checkpoint_head = 0;
     // Called only after peer MTE stores and (for URMA peers) signalled WRITE completion.
-    // Use the GM mapping table: the final CQ callback runs after Reduce has repurposed UB.
+    // The CQ callback can run after Reduce has reused its UB stages. Direct addresses
+    // stay in the statically disjoint UB journal; the fallback resolves the GM mapping.
+    const auto publish_prefix = [&](uint32_t end) __aicore__ {
+        if constexpr (kMxFp8) {
+            if (end == published_rows) return;
+            if constexpr (kUbJournal) asc_sync_data_barrier(DSB_UB);
+            else asc_sync_data_barrier(DSB_DDR);
+            for (uint32_t j = published_rows; j < end; ++j) {
+                __gm__ uint32_t* dst;
+                if constexpr (kUbJournal) {
+                    dst = reinterpret_cast<__gm__ uint32_t*>(ub_journal.ptr()[j]);
+                } else {
+                    const uint32_t route = asc_load_dev(journal + j);
+                    const auto flag = kWorkspace.mx_ready.get_ptr(buffer, kWorkspace.mx_ready_index(active_bank, route & 0xffffffu));
+                    dst = reinterpret_cast<__gm__ uint32_t*>(layout::SymBuffer::map(flag, route >> 24, sym_buffer.offsets));
+                }
+                copy_ub_to_gm(dst, ub_ready_sentinel.template ptr<uint32_t>(), 1,
+                              kDataBlockBytes / sizeof(uint32_t), kDataBlockBytes, kWriteThroughShare);
+            }
+            published_rows = end;
+        }
+    };
     const auto publish_rows = [&]() __aicore__ {
         if constexpr (kMxFp8) {
             if (pending_rows == 0) return;
-            asc_sync_data_barrier(DSB_DDR);
-            for (uint32_t j = 0; j < pending_rows; ++j) {
-                const uint32_t dst = asc_load_dev(journal + j);
-                const auto flag = kWorkspace.mx_ready.get_ptr(buffer, kWorkspace.mx_ready_index(active_bank, dst & 0xffffffu));
-                copy_ub_to_gm(reinterpret_cast<__gm__ uint32_t*>(layout::SymBuffer::map(flag, dst >> 24, sym_buffer.offsets)),
-                              ub_ready_sentinel.template ptr<uint32_t>(), 1, kDataBlockBytes / sizeof(uint32_t), kDataBlockBytes, kWriteThroughShare);
-            }
+            publish_prefix(pending_rows);
             notify<PIPE_MTE3, PIPE_S>(kCommDone);
             wait<PIPE_MTE3, PIPE_S>(kCommDone);
-            pending_rows = 0;
+            pending_rows = published_rows = checkpoint_rows = 0;
         }
     };
     const auto flush_mte = [&]() __aicore__ {
@@ -1513,7 +1539,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr uint32_t jetty_state_addr = aligned(ub_push_token.offset(num_push_stages), uint32_t{32});
     constexpr uint32_t wqe_addr = aligned(jetty_state_addr + static_cast<uint32_t>(sizeof(JettyState)), uint32_t{64});
     static_assert(aligned(static_cast<uint32_t>(sizeof(JettyState)), kDataBlockBytes) <= layout::kJettyCacheBytesPerCore);
-    static_assert(wqe_addr + wqe_bytes <= kPushEndAddr);
+    static_assert(wqe_addr + wqe_bytes <= (kUbJournal ? kJournalAddr : kPushEndAddr));
     auto jetty_state = reinterpret_cast<__ubuf__ JettyState*>(static_cast<uint64_t>(jetty_state_addr));
     const auto jetty_cache_gm = kWorkspace.urma_jetty_cache.get_ptr(buffer, static_cast<uint64_t>(core_idx) * layout::kJettyCacheBytesPerCore);
     urma::Jetty<kConfig.num_ranks, 1, kCombineWqeRows + 1, kCombineWqeDone> jetty(
@@ -1537,6 +1563,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     const auto submit_urma = [&](bool signal = false) __aicore__ {
         if (jetty.num_written_wqes == 0 and (not signal or not has_unsignaled))
             return;
+        // At decode sizes attach a checkpoint to a doorbell already scheduled by the sender.
+        // The current row may not yet be journalled here: release only the captured prefix.
+        const bool track_prefix = kEarlyEpoch && num_tokens <= 256 && !signal &&
+                                  checkpoint_rows == 0 && pending_rows > published_rows;
+        signal = signal || track_prefix;
         if (signal) {
             // Single-batch V0 reuses last WRITE for CQE; V5 Lag or multi-batch unsignaled windows append one fencing NOP.
             if (jetty.num_written_wqes > 0 and not lag_enabled and not has_unsignaled) {
@@ -1558,9 +1589,31 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         notify<PIPE_MTE3, PIPE_S>(kCommDone);
         wait<PIPE_MTE3, PIPE_S>(kCommDone);
         jetty.commit();
+        if (track_prefix) {
+            checkpoint_rows = pending_rows;
+            checkpoint_head = jetty_state->committed_head;
+        }
         timer.urma_submit();
         timer.mte_done();  // The pre-doorbell MTE3->S fence covered earlier direct peer stores.
     };
+    // The doorbell fence covers the MTE writes for this prefix. Its signalled CQE
+    // covers the URMA writes. Keep later journal entries private until both finish.
+    const auto advance_epoch = [&]() __aicore__ {
+        if constexpr (kEarlyEpoch) {
+            if (checkpoint_rows && jetty.poll() == jetty_state->completions) {
+                if (checkpoint_head == jetty_state->committed_head) timer.urma_done();
+                publish_prefix(checkpoint_rows);
+                checkpoint_rows = 0;
+            }
+            if (num_tokens > 256 && checkpoint_rows == 0 && pending_rows - published_rows >= 16 &&
+                (jetty.num_written_wqes != 0 || has_unsignaled)) {
+                submit_urma(true);
+                checkpoint_rows = pending_rows;
+                checkpoint_head = jetty_state->committed_head;
+            }
+        }
+    };
+
 #endif
 
     uint32_t num_routed_m_blocks = 0;  // Routed pool only; shared blocks are separate
@@ -2067,7 +2120,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 const auto packed = ub_push_token[stage_idx].template ptr<uint8_t>();
                 asc_lock(PIPE_V, stage_idx);
                 if constexpr (kStagedQuant)
-                    vf_quantize_staged(ub_push_token[stage_idx].ptr(), packed, ub_push_scale_scratch.ptr());
+                    vf_quantize_staged<kUnrollQuant>(ub_push_token[stage_idx].ptr(), packed, ub_push_scale_scratch.ptr());
                 else
                     vf_quantize_combine_row<kConfig.hidden, true, kGroupedQuant>(
                         ub_push_token[stage_idx].ptr(), packed, ub_push_scale_scratch.ptr());
@@ -2122,8 +2175,17 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     queue_write(kUrmaBytes);
             }
 #endif
-            if constexpr (kMxFp8)
+            if constexpr (kUbJournal) {
+                const auto flag = kWorkspace.mx_ready.get_ptr(buffer, kWorkspace.mx_ready_index(active_bank, combine_m_idx));
+                ub_journal.ptr()[pending_rows++] = reinterpret_cast<uint64_t>(layout::SymBuffer::map(flag, dst_rank_idx, ub_offsets.ptr()));
+            } else if constexpr (kMxFp8) {
                 asc_store_dev(journal + pending_rows++, combine_metadata);
+            }
+#if DEEP_GEMM_COMBINE_URMA
+            if constexpr (kEarlyEpoch) {
+                if ((pending_rows & 3u) == 0) advance_epoch();
+            }
+#endif
 
 
         }
@@ -2408,7 +2470,8 @@ template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
           bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t,
           bool kRMSNorm = false, CombineWireFormat kWireFormat = CombineWireFormat::BFloat16,
           bool kTimer = false, uint32_t kPodUnionSync = 0, bool kInterleaveNZ = false, bool kInterleaveRows = false,
-          bool kGroupedQuant = kInterleaveRows, bool kStagedQuant = false, bool kSplitUrma = false>
+          bool kGroupedQuant = kInterleaveRows, bool kStagedQuant = false, bool kSplitUrma = false,
+          bool kUnrollQuant = false, bool kEarlyEpoch = false, bool kUbJournal = false>
 __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp,
                                             layout::SymBuffer sym_buffer,
@@ -2536,7 +2599,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     } else {
         // AIV1: epilogue, communication, and early reduction
         aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kWireFormat, rmsnorm_type, kTimer,
-                           kInterleaveRows, kGroupedQuant, kStagedQuant, kSplitUrma>(buffer, output, num_tokens, rank_idx, current_epoch, prev_tokens, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps, timer
+                           kInterleaveRows, kGroupedQuant, kStagedQuant, kSplitUrma, kUnrollQuant, kEarlyEpoch, kUbJournal>(buffer, output, num_tokens, rank_idx, current_epoch, prev_tokens, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps, timer
 #if DEEP_GEMM_COMBINE_URMA
                                                            , urma_channels, urma_rows
 #endif

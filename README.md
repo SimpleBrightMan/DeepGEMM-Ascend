@@ -210,6 +210,10 @@ Mixed M-block 的路由会进入 V5 内的固定 M-block 分段路径。
 
 #19 的 BF16 哨兵是提前写入接收槽的 `0xFFFF`，会被收到的 BF16 数据覆盖，不是行内新增的网络字段。MXFP8 不以 payload 的位型判断是否到齐。两组 MXFP8 使用相同的独立就绪控制：每个 (bank, token, topk) 槽有一份 64 位 epoch，按 32 B 间隔布置供二维探测。AIV1 记录尚未发布的目的行，在相关 CQ 退休且本核 MTE3 完成后发布 epoch。每核最多暂存 128 个行号，满时需提交并完成该批。收端先核对本轮 epoch 才允许加载，避免把旧 bank 或只到了一半的行送给 Reduce。此设计增加行号记录、就绪通知和可能的批次等待；BF16 继续走 #19 原始哨兵和推测读取路径。两组 MXFP8 的有效载荷统计都不含这些控制流量。
 
+H=5120 的优化发送器默认使用 staged 量化，第二遍每次预取四组各 256 通道的 BF16 输入和对应的倒数，复用原来的 256 B scale scratch。可用 `DG_LL_COMBINE_UNROLL_QUANT=0` 对照原 staged 指令顺序，或用 `DG_LL_COMBINE_STAGED_QUANT=0` 对照 grouped 量化。
+
+EP16/32/64 的 BS256 和 BS1024 在 H=5120、TopK=6、shared=1、BF16 输出、无 RMSNorm 的 staged 分流路径上默认提前发布已完成行的 epoch。BS256 借用已有 doorbell，BS1024 累计至少 16 行后可主动提交。发送核在后续 Combine 工作中查询 CQ，确认一批的 URMA 和 MTE 都已完成后，即可发布这批行的 epoch。目的地址表占用已有 UB 空隙中的 1 KiB。将 `DG_LL_COMBINE_EARLY_EPOCH=0 DG_LL_COMBINE_UB_JOURNAL=0` 同时传给启动脚本可对照原协议。对照整个改动时再加 `DG_LL_COMBINE_UNROLL_QUANT=0`，比较两份 `--quant-ab` 报告的 staged 列。
+
 在 node0 宿主机的共享 checkout 运行：
 
 ```bash
