@@ -93,10 +93,18 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
                                  (args.num_tokens == 256 or args.num_tokens == 1024);
     const bool early_epoch = journal_supported and read_switch("DG_LL_COMBINE_EARLY_EPOCH", pipeline_epochs);
     const bool ub_journal = journal_supported and read_switch("DG_LL_COMBINE_UB_JOURNAL", pipeline_epochs);
+    uint32_t tail_batch = 0;
+    if (pipeline_epochs and early_epoch and ub_journal) {
+        const auto setting = std::getenv("DG_LL_MXFP8_TAIL_BATCH");
+        const std::string_view batch = setting ? setting : "8";
+        DJ_HOST_ASSERT(batch == "0" or batch == "4" or batch == "8", "DG_LL_MXFP8_TAIL_BATCH must be 0, 4 or 8");
+        tail_batch = batch[0] - '0';
+    }
     const auto sender_args = (interleave_rows or grouped_quant or split_urma or early_epoch or ub_journal)
         ? std::format(", {}, {}, {}, {}, {}, {}, {}", interleave_rows, grouped_quant, staged_quant, split_urma, unroll_quant, early_epoch, ub_journal) : "";
     const auto code = std::format(R"(
 #define DEEP_GEMM_COMBINE_URMA {}
+#define DEEP_GEMM_MXFP8_TAIL_BATCH {}
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
@@ -104,7 +112,7 @@ static void __instantiate() {{
 }}
 
 )",
-        args.urma_channels != nullptr ? 1 : 0,
+        args.urma_channels != nullptr ? 1 : 0, tail_batch,
         config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,

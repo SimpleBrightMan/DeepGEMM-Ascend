@@ -214,6 +214,22 @@ H=5120 的优化发送器默认使用 staged 量化，第二遍每次预取四�
 
 EP16/32/64 的 BS256 和 BS1024 在 H=5120、TopK=6、shared=1、BF16 输出、无 RMSNorm 的 staged 分流路径上默认提前发布已完成行的 epoch。BS256 借用已有 doorbell，BS1024 累计至少 16 行后可主动提交。发送核在后续 Combine 工作中查询 CQ，确认一批的 URMA 和 MTE 都已完成后，即可发布这批行的 epoch。目的地址表占用已有 UB 空隙中的 1 KiB。将 `DG_LL_COMBINE_EARLY_EPOCH=0 DG_LL_COMBINE_UB_JOURNAL=0` 同时传给启动脚本可对照原协议。对照整个改动时再加 `DG_LL_COMBINE_UNROLL_QUANT=0`，比较两份 `--quant-ab` 报告的 staged 列。
 
+上述默认 epoch 路径使用两组 UB 尾部缓冲区。每个 AIV1 准备好本批 4096 B 本地数据和 WQE 后敲 doorbell，再用 MTE3 把各行的 1184 B 尾部写到 peer。下一批可复用另一组缓冲区。每条远端 routed 行对应一个 WRITE，Reduce 在两路传输都完成、收到本轮 epoch 后读取。
+
+从 node0 宿主机的共享仓库根目录运行下面的命令，可以对照同一分流路径的三种设置。三组均使用 MXFP8 staged 量化，每组 30 轮，按每轮最慢 rank 的 kernel 耗时报告 P50/P95 和相对 0 的差值。
+
+```bash
+SKIP_BUILD=0 ENABLE_TIMER=0 BS_LIST="256 1024" bash run_ep64_fp8_combine.sh --tail-ab
+```
+
+| DG_LL_MXFP8_TAIL_BATCH | 含义 |
+| --- | --- |
+| 0 | 665637b 的发送策略，peer 尾部在 doorbell 前下发 |
+| 4 | 每核最多 4 个远端 WRITE 一批，doorbell 后发送尾部 |
+| 8（默认） | 每核最多 8 个远端 WRITE 一批，doorbell 后发送尾部 |
+
+脚本默认 balanced 路由，可通过 ROUTING=uniform 或 ROUTING=skew 覆盖；本分支的扩展编译过一次后可用 SKIP_BUILD=1。通用 API 仍需显式选择 MXFP8。双缓冲策略在前述 BS256/1024 的优化分流路径且提前发布 epoch 与 UB 地址表均开启时生效。
+
 在 node0 宿主机的共享 checkout 运行：
 
 ```bash

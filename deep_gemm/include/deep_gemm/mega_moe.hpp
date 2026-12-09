@@ -1,5 +1,9 @@
 #pragma once
 
+#ifndef DEEP_GEMM_MXFP8_TAIL_BATCH
+#define DEEP_GEMM_MXFP8_TAIL_BATCH 0
+#endif
+
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/comm/mega_moe.hpp>
 #include <deep_gemm/dispatch_pair.hpp>
@@ -1544,7 +1548,18 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     const auto jetty_cache_gm = kWorkspace.urma_jetty_cache.get_ptr(buffer, static_cast<uint64_t>(core_idx) * layout::kJettyCacheBytesPerCore);
     urma::Jetty<kConfig.num_ranks, 1, kCombineWqeRows + 1, kCombineWqeDone> jetty(
         jetty_state, ub_ptr<uint64_t>(1, 1, wqe_addr).ptr(), urma_channels, rank_idx, core_idx, jetty_cache_gm);
+#if DEEP_GEMM_MXFP8_TAIL_BATCH
+    constexpr uint32_t batch_rows = DEEP_GEMM_MXFP8_TAIL_BATCH;
+    static_assert((batch_rows == 4 || batch_rows == 8) && kSplitUrma && kStagedQuant && kUbJournal && kEarlyEpoch);
+    constexpr uint32_t kTailBytes = kMxBytes - kUrmaBytes;
+    constexpr ub_ptr<uint8_t> tail_slots(1, kTailBytes, aligned(wqe_addr + wqe_bytes, uint32_t{32}));
+    constexpr ub_ptr<uint64_t> tail_peers(1, batch_rows, tail_slots.offset(2 * batch_rows));
+    static_assert(kTailBytes == 1184 && tail_peers.offset(1) <= kJournalAddr);
+    uint32_t tail_bank = 0;
+    bool tails_in_flight = false;
+#else
     const uint32_t batch_rows = num_tokens > 256 ? 32u : kCombineWqeRows;
+#endif
     const uint32_t overlap_rows = num_tokens <= 128 ? 1u : (num_tokens <= 256 ? 4u : 16u);
     const uint32_t initial_urma_head = jetty_state->head;
     uint32_t num_nop_wqes = 0;
@@ -1584,6 +1599,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         } else {
             has_unsignaled = true;
         }
+#if DEEP_GEMM_MXFP8_TAIL_BATCH
+        const uint32_t tail_count = jetty.num_written_wqes;  // Excludes any checkpoint NOP.
+#endif
         jetty.flush_stage();
         // 等 WQE DMA 完成，再敲 doorbell。单独的槽信用留给下一批 begin_stage。
         notify<PIPE_MTE3, PIPE_S>(kCommDone);
@@ -1594,14 +1612,35 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             checkpoint_head = jetty_state->committed_head;
         }
         timer.urma_submit();
-        timer.mte_done();  // The pre-doorbell MTE3->S fence covered earlier direct peer stores.
+        timer.mte_done();  // The pre-doorbell fence retired every earlier MTE3 store.
+#if DEEP_GEMM_MXFP8_TAIL_BATCH
+        tails_in_flight = tail_count != 0;
+        if (tail_count) {
+            asc_sync_data_barrier(DSB_UB);
+            for (uint32_t i = 0; i < tail_count; ++i) {
+                auto dst = reinterpret_cast<__gm__ uint8_t*>(tail_peers.ptr()[i]);
+                copy_ub_to_gm(dst, tail_slots[tail_bank * batch_rows + i].ptr(), 1,
+                              kTailBytes, kTailBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                timer.mte_submit();
+            }
+            tail_bank ^= 1;  // The pre-doorbell fence freed the other bank.
+        }
+#endif
     };
-    // The doorbell fence covers the MTE writes for this prefix. Its signalled CQE
-    // covers the URMA writes. Keep later journal entries private until both finish.
+    // Publish a prefix only after both transports finish. Earlier batches are
+    // covered by a later doorbell fence; the latest batch may still have peer tails in flight.
     const auto advance_epoch = [&]() __aicore__ {
         if constexpr (kEarlyEpoch) {
             if (checkpoint_rows && jetty.poll() == jetty_state->completions) {
-                if (checkpoint_head == jetty_state->committed_head) timer.urma_done();
+                if (checkpoint_head == jetty_state->committed_head) {
+                    timer.urma_done();
+#if DEEP_GEMM_MXFP8_TAIL_BATCH
+                    if (tails_in_flight) {
+                        flush_mte();
+                        tails_in_flight = false;
+                    }
+#endif
+                }
                 publish_prefix(checkpoint_rows);
                 checkpoint_rows = 0;
             }
@@ -2119,6 +2158,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 constexpr ub_ptr<uint8_t> ub_push_scale_scratch(1, layout::kCombineScaleScratchBytes, kCombineScaleScratchAddr);
                 const auto packed = ub_push_token[stage_idx].template ptr<uint8_t>();
                 asc_lock(PIPE_V, stage_idx);
+#if DEEP_GEMM_MXFP8_TAIL_BATCH
+                if (via_urma) {
+                    const uint32_t slot = jetty.num_written_wqes;
+                    tail_peers.ptr()[slot] = reinterpret_cast<uint64_t>(peer_row) + kUrmaBytes;
+                    vf_quantize_staged_to<kUnrollQuant>(ub_push_token[stage_idx].ptr(), packed,
+                        tail_slots[tail_bank * batch_rows + slot].ptr(), ub_push_scale_scratch.ptr());
+                } else
+#endif
                 if constexpr (kStagedQuant)
                     vf_quantize_staged<kUnrollQuant>(ub_push_token[stage_idx].ptr(), packed, ub_push_scale_scratch.ptr());
                 else
@@ -2129,13 +2176,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 asc_lock(PIPE_MTE3, stage_idx);
                 const uint32_t bytes = via_urma ? kUrmaBytes : kMxBytes;
                 copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(dst), packed, 1, bytes, bytes, packed_store_hint);
-                if constexpr (kSplitUrma) {
+                if constexpr (kSplitUrma && !DEEP_GEMM_MXFP8_TAIL_BATCH) {
                     if (via_urma)
                         copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(peer_row) + kUrmaBytes, packed + kUrmaBytes,
                                       1, kMxBytes - kUrmaBytes, kMxBytes - kUrmaBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
                 }
                 if constexpr (kTimer) {
-                    if (kSplitUrma or not via_urma) timer.mte_submit();
+                    if ((kSplitUrma && !DEEP_GEMM_MXFP8_TAIL_BATCH) or not via_urma) timer.mte_submit();
                 }
                 asc_unlock(PIPE_MTE3, stage_idx);
             } else if constexpr (kMxFp8) {
@@ -2169,7 +2216,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 asc_unlock(PIPE_MTE3, stage_idx);
             }
 #if DEEP_GEMM_COMBINE_URMA
-            // The batch doorbell follows MTE3 retirement of both payloads and WQEs.
+            // The batch doorbell follows MTE3 retirement of the local WRITE sources and WQEs.
             if constexpr (kMxFp8) {
                 if (via_urma)
                     queue_write(kUrmaBytes);

@@ -20,7 +20,7 @@ on_node() {
     shift
     local key
     local -a overrides=() unset_args=()
-    for key in DG_LL_MXFP8_SPLIT_URMA DG_LL_COMBINE_UNROLL_QUANT DG_LL_COMBINE_EARLY_EPOCH DG_LL_COMBINE_UB_JOURNAL; do
+    for key in DG_LL_MXFP8_SPLIT_URMA DG_LL_MXFP8_TAIL_BATCH DG_LL_COMBINE_UNROLL_QUANT DG_LL_COMBINE_EARLY_EPOCH DG_LL_COMBINE_UB_JOURNAL; do
         unset_args+=(-u "$key")
         if [[ -v $key ]]; then overrides+=("$key=${!key}"); fi
     done
@@ -77,8 +77,8 @@ prepare() {
     fi
     local ext
     ext=$("$python" -c 'from pathlib import Path; import deep_gemm; p=Path(deep_gemm._C.__file__).resolve(); assert p.parent==Path.cwd()/"deep_gemm",p; print(p)')
-    if ! "$python" -c 'import deep_gemm; assert hasattr(deep_gemm._C, "_mx_trace_layout") and hasattr(deep_gemm._C.SymmBuffer, "_mx_urma_stats")' || ! LC_ALL=C grep -aFqs DG_LL_COMBINE_UNROLL_QUANT "$ext" || LC_ALL=C grep -aEqs "DG_LL_COMBINE_SEND_REPLAY|DG_LL_COMBINE_PROFILE_SYNC" "$ext"; then
-        echo "Use SKIP_BUILD=0 to build the single-token timer v11 extension in $repo" >&2
+    if ! "$python" -c 'import deep_gemm; assert hasattr(deep_gemm._C, "_mx_trace_layout") and hasattr(deep_gemm._C.SymmBuffer, "_mx_urma_stats")' || ! LC_ALL=C grep -aFqs DG_LL_MXFP8_TAIL_BATCH "$ext" || LC_ALL=C grep -aEqs "DG_LL_COMBINE_SEND_REPLAY|DG_LL_COMBINE_PROFILE_SYNC" "$ext"; then
+        echo "Use SKIP_BUILD=0 to build the post-doorbell MXFP8 extension in $repo" >&2
         return 1
     fi
 }
@@ -96,11 +96,18 @@ worker() {
     local staged=1
     case $phase in
         grouped) staged=0 ;; staged) step=1 ;;
+        tail0|tail4|tail8)
+            export DG_LL_MXFP8_TAIL_BATCH="${phase#tail}"
+            step=$((DG_LL_MXFP8_TAIL_BATCH / 4))
+            export DG_LL_MXFP8_SPLIT_URMA=1 DG_LL_COMBINE_UNROLL_QUANT=1
+            export DG_LL_COMBINE_EARLY_EPOCH=1 DG_LL_COMBINE_UB_JOURNAL=1
+            ;;
         urma_a) step=0; export DG_LL_MXFP8_SPLIT_URMA=0 ;; split_a) step=1; export DG_LL_MXFP8_SPLIT_URMA=1 ;;
         split_b) step=2; export DG_LL_MXFP8_SPLIT_URMA=1 ;; urma_b) step=3; export DG_LL_MXFP8_SPLIT_URMA=0 ;;
         *) return 2 ;;
     esac
-    export DG_TRANSPORT_CHECK=$([[ $phase == urma_a ]] && echo 1 || echo 0)
+    export DG_TAIL_AB=$([[ $phase == tail* ]] && echo 1 || echo 0)
+    export DG_TRANSPORT_CHECK=$([[ $phase == urma_a || $phase == tail* ]] && echo 1 || echo 0)
     export DG_TRANSPORT_AB=$([[ $phase == urma_* || $phase == split_* ]] && echo 1 || echo 0)
     export MASTER_ADDR="${hosts[0]}" MASTER_PORT="$((port+step))" WORLD_SIZE=8 RANK="$node"
     export DG_HCCL_LAYER=hybrid HCCL_OP_EXPANSION_MODE=AIV HCCL_CONNECT_TIMEOUT=1200 EP_DISABLE_BARRIER_PROFILING=0
@@ -226,6 +233,8 @@ def test(local_rank, directory, timed, routing, batches):
                                               force_mte=os.getenv('COMBINE_POLICY', 'auto') == 'mte')
         if os.getenv('DG_TRANSPORT_AB') == '1' and not policy.combine_urma:
             raise ValueError(f'BS{bs} has no remote URMA policy for --transport-ab')
+        if os.getenv('DG_TAIL_AB') == '1' and (not policy.combine_urma or bs not in (256, 1024)):
+            raise ValueError(f'--tail-ab requires BS256 or BS1024 with the remote URMA policy, got BS{bs}')
         if rank == 0:
             print(f'BS{bs} combine backend={policy.backend}', flush=True)
         base = deep_gemm.SymmBuffer(group, 384, bs, 6, 5120, 2304, num_shared_experts=1, union_sync=policy.union_sync,
@@ -265,6 +274,8 @@ def test(local_rank, directory, timed, routing, batches):
                 if wrong.item():
                     raise RuntimeError(f'BS{bs}: measured URMA WRITE width differs from {expected} B; check build and worker environment')
                 if rank == 0:
+                    if os.getenv('DG_TAIL_AB') == '1':
+                        print(f"BS{bs} split tail_batch={os.environ['DG_LL_MXFP8_TAIL_BATCH']}", flush=True)
                     print(f'BS{bs} measured MXFP8: URMA={expected} B MTE_tail={h+h//32-expected} B per remote row', flush=True)
             if local_rank == 0:
                 # The upstream HBM/Comm estimates assume a BF16 return row.
@@ -319,7 +330,11 @@ def percentiles(values):
     return [median(values), quantiles(values, n=100, method='inclusive')[94] if len(values) > 1 else values[0]]
 
 ab = (run/'urma_a').is_dir()
-modes = ('urma_a','split_a','split_b','urma_b') if ab else ('grouped','staged')
+tail_ab = (run/'tail0').is_dir()
+if tail_ab:
+    modes = ('tail0', 'tail4', 'tail8')
+else:
+    modes = ('urma_a','split_a','split_b','urma_b') if ab else ('grouped','staged')
 node0_log, = (run / modes[0]).glob('node0_*.log')
 log = node0_log.read_text()
 backends = dict(re.findall(r'^BS(\d+) combine backend=(mte|v0|v5)$', log, re.M))
@@ -357,6 +372,29 @@ for mode in modes:
             off = results[mode, bs]
             print(f'BS{bs} {mode} {kind} submits={nsubmit} observed_completions={ndone}')
             off.extend([*on, on[0]-off[0], on[1]-off[1]])
+if tail_ab:
+    print('MXFP8 split URMA, timer OFF, maximum across 64 ranks per launch, 30 launches per batch size.')
+    print('BS    tail_batch    P50/us    P95/us    delta P50/us    delta P95/us')
+    for bs in batches:
+        ref50, ref95 = results['tail0', bs][:2]
+        row_counts = set()
+        for mode in modes:
+            batch = int(mode[4:])
+            file, = (run/mode).glob('node0_*.log')
+            lines = file.read_text().splitlines()
+            if (f'BS{bs} split tail_batch={batch}' not in lines or
+                    f'BS{bs} measured MXFP8: URMA=4096 B MTE_tail=1184 B per remote row' not in lines):
+                raise ValueError(f'Missing split transport or tail_batch confirmation for {mode}, BS{bs}')
+            match = re.search(rf'^BS{bs} staged=1 urma=True matches grouped MTE on 64 ranks; URMA WRITEs=(\d+)$',
+                              '\n'.join(lines), re.M)
+            if not match or int(match[1]) <= 0:
+                raise ValueError(f'Missing split sender correctness check for {mode}, BS{bs}')
+            row_counts.add(int(match[1]))
+            p50, p95 = results[mode, bs][:2]
+            print(f'{bs:4} {batch:13} {p50:9.3f} {p95:9.3f} {p50-ref50:+15.3f} {p95-ref95:+15.3f}')
+        if len(row_counts) != 1:
+            raise ValueError(f'BS{bs}: routed WRITE counts differ across tail batch sizes')
+    raise SystemExit(0)
 if ab:
     print('All percentiles below are kernel-only, timer OFF, per-iteration maximum across 64 ranks.')
     print('Order: URMA, split, split, URMA. Values in us.')
@@ -436,12 +474,13 @@ stop_local() {
 
 phases=(grouped staged)
 case ${1:---quant-ab} in
-    --help|-h) echo "Usage: [SKIP_BUILD=1] [ENABLE_TIMER=1] [BS_LIST='256 1024'] bash $0 --quant-ab | --transport-ab"; exit ;;
+    --help|-h) echo "Usage: [SKIP_BUILD=1] [ENABLE_TIMER=1] [BS_LIST='256 1024'] bash $0 --quant-ab | --transport-ab | --tail-ab"; exit ;;
     --prepare) prepare; exit ;;
     --worker) worker "$2" "$3" "$4"; exit ;;
     --report) shift; report "$@"; exit ;;
     --stop) stop_local "$2" "$3"; exit ;;
     --quant-ab) ;;
+    --tail-ab) phases=(tail0 tail4 tail8) ;;
     --transport-ab) phases=(urma_a split_a split_b urma_b) ;;
     *) echo "Unknown argument $1; use --help" >&2; exit 2 ;;
 esac
@@ -483,7 +522,7 @@ trap 'exit 130' INT TERM
 on_node 0 --prepare 2>&1 | tee "$run/build_node0_$ts.log"
 for phase in "${phases[@]}"; do
     mkdir "$run/$phase"
-    if [[ $phase == urma_* || $phase == split_* ]]; then require_ep64_idle; fi
+    if [[ $phase == urma_* || $phase == split_* || $phase == tail* ]]; then require_ep64_idle; fi
     echo "Running $phase MXFP8, BS=${batches[*]}, timer=$timer"
     pids=()
     for node in "${!hosts[@]}"; do

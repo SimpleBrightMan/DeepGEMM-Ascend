@@ -95,11 +95,24 @@ __simd_callee__ inline void quant_slab(__ubuf__ bfloat16_t* src, __ubuf__ uint8_
     asc_storealign_pack(reinterpret_cast<__ubuf__ uint16_t*>(final_scales), codes, active);
 }
 
+// The wire tail starts with 1024 data bytes, followed by all 160 scale bytes.
+template <bool kUnroll = false>
+__simd_callee__ inline void quantize_staged_slabs(__ubuf__ bfloat16_t* x, __ubuf__ uint8_t* head,
+                                                __ubuf__ uint8_t* tail, __ubuf__ uint8_t* tmp) {
+    auto scratch = reinterpret_cast<__ubuf__ uint16_t*>(tmp);
+    quant_slab<4096, kUnroll>(x, head, tail + 1024, scratch);
+    quant_slab<1024, kUnroll>(x + 4096, tail, tail + 1024 + 128, scratch);
+}
+
 template <bool kUnroll = false>
 __simd_vf__ inline void vf_quantize_staged(__ubuf__ bfloat16_t* x, __ubuf__ uint8_t* out, __ubuf__ uint8_t* tmp) {
-    auto scratch = reinterpret_cast<__ubuf__ uint16_t*>(tmp);
-    quant_slab<4096, kUnroll>(x, out, out + 5120, scratch);
-    quant_slab<1024, kUnroll>(x + 4096, out + 4096, out + 5120 + 128, scratch);
+    quantize_staged_slabs<kUnroll>(x, out, out + 4096, tmp);
+}
+
+template <bool kUnroll>
+__simd_vf__ inline void vf_quantize_staged_to(__ubuf__ bfloat16_t* x, __ubuf__ uint8_t* head,
+                                              __ubuf__ uint8_t* tail, __ubuf__ uint8_t* tmp) {
+    quantize_staged_slabs<kUnroll>(x, head, tail, tmp);
 }
 
 } // namespace deep_gemm::mega_moe

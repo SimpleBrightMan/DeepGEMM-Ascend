@@ -65,3 +65,28 @@ class TransportReportTests(unittest.TestCase):
                 with patch.object(sys, 'argv', ['report', tmp, '0', '256']), contextlib.redirect_stdout(out):
                     exec(compile(report, 'report', 'exec'), {})
                 self.assertIn(f'URMA_payload={10*head} B, peer_MTE_tail={10*tail} B', out.getvalue())
+
+    def test_tail_batches_validate_each_phase_before_comparing_latency(self):
+        script = Path(__file__).resolve().parents[1] / 'run_ep64_fp8_combine.sh'
+        _, report = re.findall("<<'PY'\n(.*?)\nPY\n", script.read_text(encoding='utf8'), re.S)
+        runner = ModuleType('run_megamoe_ep64')
+        runner.verify = lambda *args: None
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, run_megamoe_ep64=runner):
+            for batch, p50 in ((0, 230), (4, 215), (8, 220)):
+                path = Path(tmp) / f'tail{batch}'
+                path.mkdir()
+                (path/'rank_max_percentiles.csv').write_text(f'tokens_per_rank,p50_us,p95_us\n256,{p50},{p50+2}\n')
+                (path/'node0_fixture.log').write_text(
+                    f'BS256 combine backend=v0\nBS256 split tail_batch={batch}\n'
+                    'BS256 measured MXFP8: URMA=4096 B MTE_tail=1184 B per remote row\n'
+                    'BS256 staged=1 urma=True matches grouped MTE on 64 ranks; URMA WRITEs=42\n')
+            with patch.object(sys, 'argv', ['report', tmp, '0', '256']):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as done:
+                    exec(compile(report, 'report', 'exec'), {})
+                self.assertEqual(done.exception.code, 0)
+                self.assertIn('-15.000', output.getvalue())
+                log = Path(tmp)/'tail4/node0_fixture.log'
+                log.write_text(log.read_text().replace('WRITEs=42', 'WRITEs=3'))
+                with contextlib.redirect_stdout(output), self.assertRaisesRegex(ValueError, 'WRITE counts differ'):
+                    exec(compile(report, 'report', 'exec'), {})
