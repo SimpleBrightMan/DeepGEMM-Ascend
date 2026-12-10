@@ -185,7 +185,7 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 
 EP64 Flash（8 机 × 8 卡）可直接使用官方的 `SymmBuffer(...)` 和 `fp8_fp4_mega_moe(y, w1, w2, buffer, ...)` 调用。创建 root buffer 时检查一次 HCCL 本地拓扑，views 继承同一布局。首次实际使用时准备 URMA 通道，JIT dry-run 不建链。
 
-每次 LL 融合 kernel 启动时，各 rank 的 AIV0 通过 UBMEM 把本地 `y.size(0)` 写给所有 rank。每个 rank 的一个 AIV1 标量核校验 epoch、取最大 BS，并发布本地决定。AIV0 同时准备 dispatch 元数据，到生成专家源行步长时才需要区分 V0/V5；AIC 可先开始 shared GMM1，在进入 routed 调度时读取决定。每个 rank 的输入和输出仍按自己的行数处理。目标为 EP64、H=5120、I=2304、384 专家、TopK=6、shared=1。
+每次 LL 融合 kernel 启动时，各 rank 的 AIV0 通过 UBMEM 把本地 `y.size(0)` 写给所有 rank。每个 rank 的一个 AIV1 启动 32 线程的 SIMT warp，并行读取各发送方本轮 epoch 的 BS。EP32 每线程处理一个发送方，EP64 处理两个。warp 归约取最大值后，由线程 0 发布本地决定。AIV0 同时准备 dispatch 元数据，到生成专家源行步长时才需要区分 V0/V5；AIC 可先开始 shared GMM1，在进入 routed 调度时读取决定。每个 rank 的输入和输出仍按自己的行数处理。目标为 EP64、H=5120、I=2304、384 专家、TopK=6、shared=1。
 
 | 全组最大 BS | Combine |
 | --- | --- |
