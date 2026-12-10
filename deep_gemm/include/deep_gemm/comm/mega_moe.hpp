@@ -52,32 +52,48 @@ __aicore__ inline void print_peer_timeout(uint32_t rank_idx, uint32_t aiv_idx, u
                          rank_idx, aiv_idx, peer_idx, prefix, wait_done);
 }
 
-// Only the first AIV0 on each rank posts an offer. Root clears each consumed slot
-// before broadcasting a decision, so a fast rank cannot overwrite an unread offer.
-// The stream cannot enter the next collective launch until all local lanes consumed this decision.
+// Each AIV0 sends this rank's batch size to its stripe of peers. A fast rank
+// may start its next call before a slower peer consumes this one. Alternate
+// inbox banks and validate the generation before publishing a local result.
 template <const auto& kWorkspace>
 __aicore__ inline layout::BatchDecision exchange_batch_size(layout::SymBuffer sym, uint32_t tokens, uint32_t urma_min) {
     const auto local = __builtin_bit_cast(__gm__ uint8_t*, static_cast<uint64_t>(sym.base));
     const uint64_t epoch = asc_load_dev(&kWorkspace.retired.get_ptr(local)->epoch) + 1;
     const auto decision = kWorkspace.batch_decision.get_ptr(local);
     if ASCEND_IS_AIV {
-        if (block_idx == 0 && asc_get_sub_block_id() == 0) {
-            auto offer = kWorkspace.batch_offers.get_ptr(local, sym.rank_idx);
-            asc_store_dev(layout::SymBuffer::map(offer, 0, sym.offsets), tokens + 1u);  // includes BS=0
+        if (asc_get_sub_block_id() == 0) {
+            constexpr uint32_t ranks = kWorkspace.config.num_ranks;
+            constexpr uint32_t count_bits = 13;
+            constexpr uint32_t count_mask = (1u << count_bits) - 1;
+            static_assert(layout::kNumFastSrcSlotsPerExpert < count_mask);
+            const uint32_t bank = (epoch & 1u) * (kL2SectorBytes / (2 * sizeof(uint64_t)));
+            const uint32_t generation = static_cast<uint32_t>(epoch);
+            // Rank zero's V0 threshold retains its original meaning even with
+            // inconsistent settings. Thresholds above 256 all disable V0.
+            const uint64_t offer = (static_cast<uint64_t>(generation) << 32) |
+                (min(urma_min, 257u) << count_bits) | (tokens + 1u);
+            auto source_slot = kWorkspace.batch_offers.template get_ptr<uint64_t>(local, sym.rank_idx) + bank;
+            for (uint32_t step = block_idx; step < ranks; step += kNumAICores) {
+                const uint32_t peer = (sym.rank_idx + step) % ranks;
+                asc_store_dev(layout::SymBuffer::map(source_slot, peer, sym.offsets), offer);
+            }
             asc_sync_data_barrier(DSB_DDR);
-            if (sym.rank_idx == 0) {
-                uint32_t max_tokens = 0;
-                for (uint32_t peer = 0; peer < kWorkspace.config.num_ranks; ++peer) {
-                    auto slot = kWorkspace.batch_offers.get_ptr(local, peer);
-                    uint32_t value;
-                    wait_until([&]() __aicore__ { value = asc_load_dev(slot); return value != 0; },
-                               [&]() __aicore__ { print_peer_timeout(0, 0, peer, epoch, false); });
-                    max_tokens = max(max_tokens, value - 1);
-                    asc_store_dev(slot, 0u);
+            if (block_idx == 0) {
+                uint32_t max_tokens = 0, root_min = 32;
+                for (uint32_t src = 0; src < ranks; ++src) {
+                    auto slot = kWorkspace.batch_offers.template get_ptr<uint64_t>(local, src) + bank;
+                    uint64_t seen;
+                    wait_until([&]() __aicore__ {
+                        seen = asc_load_dev(slot);
+                        return seen != 0 && static_cast<uint32_t>(seen >> 32) == generation;
+                    }, [&]() __aicore__ { print_peer_timeout(sym.rank_idx, 0, src, epoch, false); });
+                    const uint32_t data = static_cast<uint32_t>(seen);
+                    max_tokens = max(max_tokens, (data & count_mask) - 1);
+                    if (src == 0) root_min = data >> count_bits;
+                    asc_store_dev(slot, uint64_t{0});
                 }
-                const auto backend = layout::combine_backend(max_tokens, urma_min);
                 asc_store_dev(&decision->max_tokens, max_tokens);
-                asc_store_dev(&decision->backend, static_cast<uint32_t>(backend));
+                asc_store_dev(&decision->backend, static_cast<uint32_t>(layout::combine_backend(max_tokens, root_min)));
                 asc_sync_data_barrier(DSB_DDR);
                 asc_store_dev(&decision->epoch, epoch);
                 asc_sync_data_barrier(DSB_DDR);
@@ -85,23 +101,9 @@ __aicore__ inline layout::BatchDecision exchange_batch_size(layout::SymBuffer sy
         }
     }
     wait_until([&]() __aicore__ { return asc_load_dev(&decision->epoch) == epoch; },
-               [&]() __aicore__ { print_peer_timeout(sym.rank_idx, block_idx, 0, epoch, true); });
+               [&]() __aicore__ { print_local_timeout(sym.rank_idx); });
     asc_sync_data_barrier(DSB_DDR);
-    const layout::BatchDecision selected{epoch, asc_load_dev(&decision->max_tokens), asc_load_dev(&decision->backend)};
-    if ASCEND_IS_AIV {
-        if (sym.rank_idx == 0 && asc_get_sub_block_id() == 0) {
-            // Fan out the decision across AIV0s. Publish the full epoch last.
-            for (uint32_t peer = 1 + block_idx; peer < kWorkspace.config.num_ranks; peer += kNumAICores) {
-                auto dst = layout::SymBuffer::map(decision, peer, sym.offsets);
-                asc_store_dev(&dst->max_tokens, selected.max_tokens);
-                asc_store_dev(&dst->backend, selected.backend);
-                asc_sync_data_barrier(DSB_DDR);
-                asc_store_dev(&dst->epoch, epoch);
-            }
-            asc_sync_data_barrier(DSB_DDR);
-        }
-    }
-    return selected;
+    return {epoch, asc_load_dev(&decision->max_tokens), asc_load_dev(&decision->backend)};
 }
 
 template <const auto& kWorkspace>
