@@ -52,6 +52,58 @@ __aicore__ inline void print_peer_timeout(uint32_t rank_idx, uint32_t aiv_idx, u
                          rank_idx, aiv_idx, peer_idx, prefix, wait_done);
 }
 
+// Only the first AIV0 on each rank posts an offer. Root clears each consumed slot
+// before broadcasting a decision, so a fast rank cannot overwrite an unread offer.
+// The stream cannot enter the next collective launch until all local lanes consumed this decision.
+template <const auto& kWorkspace>
+__aicore__ inline layout::BatchDecision exchange_batch_size(layout::SymBuffer sym, uint32_t tokens, uint32_t urma_min) {
+    const auto local = __builtin_bit_cast(__gm__ uint8_t*, static_cast<uint64_t>(sym.base));
+    const uint64_t epoch = asc_load_dev(&kWorkspace.retired.get_ptr(local)->epoch) + 1;
+    const auto decision = kWorkspace.batch_decision.get_ptr(local);
+    if ASCEND_IS_AIV {
+        if (block_idx == 0 && asc_get_sub_block_id() == 0) {
+            auto offer = kWorkspace.batch_offers.get_ptr(local, sym.rank_idx);
+            asc_store_dev(layout::SymBuffer::map(offer, 0, sym.offsets), tokens + 1u);  // includes BS=0
+            asc_sync_data_barrier(DSB_DDR);
+            if (sym.rank_idx == 0) {
+                uint32_t max_tokens = 0;
+                for (uint32_t peer = 0; peer < kWorkspace.config.num_ranks; ++peer) {
+                    auto slot = kWorkspace.batch_offers.get_ptr(local, peer);
+                    uint32_t value;
+                    wait_until([&]() __aicore__ { value = asc_load_dev(slot); return value != 0; },
+                               [&]() __aicore__ { print_peer_timeout(0, 0, peer, epoch, false); });
+                    max_tokens = max(max_tokens, value - 1);
+                    asc_store_dev(slot, 0u);
+                }
+                const auto backend = layout::combine_backend(max_tokens, urma_min);
+                asc_store_dev(&decision->max_tokens, max_tokens);
+                asc_store_dev(&decision->backend, static_cast<uint32_t>(backend));
+                asc_sync_data_barrier(DSB_DDR);
+                asc_store_dev(&decision->epoch, epoch);
+                asc_sync_data_barrier(DSB_DDR);
+            }
+        }
+    }
+    wait_until([&]() __aicore__ { return asc_load_dev(&decision->epoch) == epoch; },
+               [&]() __aicore__ { print_peer_timeout(sym.rank_idx, block_idx, 0, epoch, true); });
+    asc_sync_data_barrier(DSB_DDR);
+    const layout::BatchDecision selected{epoch, asc_load_dev(&decision->max_tokens), asc_load_dev(&decision->backend)};
+    if ASCEND_IS_AIV {
+        if (sym.rank_idx == 0 && asc_get_sub_block_id() == 0) {
+            // Fan out the decision across AIV0s. Publish the full epoch last.
+            for (uint32_t peer = 1 + block_idx; peer < kWorkspace.config.num_ranks; peer += kNumAICores) {
+                auto dst = layout::SymBuffer::map(decision, peer, sym.offsets);
+                asc_store_dev(&dst->max_tokens, selected.max_tokens);
+                asc_store_dev(&dst->backend, selected.backend);
+                asc_sync_data_barrier(DSB_DDR);
+                asc_store_dev(&dst->epoch, epoch);
+            }
+            asc_sync_data_barrier(DSB_DDR);
+        }
+    }
+    return selected;
+}
+
 template <const auto& kWorkspace>
 __aicore__ inline bool is_block_ready(__gm__ uint8_t* buffer, layout::ProgressStage stage,
                                       uint32_t progress_slot_idx, uint32_t num_expected_completions) {
