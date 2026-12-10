@@ -69,30 +69,55 @@ __aicore__ inline void post_batch_offers(layout::SymBuffer sym, uint32_t tokens,
     asc_sync_data_barrier(DSB_DDR);
 }
 
-// A separate AIV1 scalar lane consumes this rank's inbox concurrently with
-// route staging. Each new generation uses the other bank until its peers catch up.
+// The single consumer warp polls, clears and reduces the active bank. A warp
+// lane owns one sender at EP32 and two at EP64. No data leaves the rank.
+template <const auto& kWorkspace>
+__simt_vf__ __aicore__ __launch_bounds__(32)
+void vf_decide_batch(__gm__ uint8_t* local, uint32_t rank_idx, uint64_t epoch) {
+    constexpr uint32_t ranks = kWorkspace.config.num_ranks;
+    static_assert(ranks == 32 || ranks == 64);
+    const uint32_t tid = threadIdx.x;
+    const uint32_t bank = (epoch & 1u) * (kL2SectorBytes / (2 * sizeof(uint64_t)));
+    uint32_t maximum = 0, root_min = 32;
+    for (uint32_t src = tid; src < ranks; src += 32) {
+        auto slot = kWorkspace.batch_offers.template get_ptr<uint64_t>(local, src) + bank;
+        auto visible = reinterpret_cast<__gm__ volatile uint64_t*>(slot);
+        uint64_t seen;
+        const uint64_t start = clock64();
+        while ((seen = *visible) == 0 || static_cast<uint32_t>(seen >> 32) != static_cast<uint32_t>(epoch)) {
+            if (clock64() - start >= 60ull * 1650000000ull) {
+                __asc_simt_vf::printf("batch offer timeout rank=%u peer=%u\n", rank_idx, src);
+                __trap();
+            }
+        }
+        const uint32_t data = static_cast<uint32_t>(seen);
+        const uint32_t count = (data & kOfferCountMask) - 1;
+        maximum = count > maximum ? count : maximum;
+        if (src == 0) root_min = data >> kOfferCountBits;
+        asc_stcg(slot, uint64_t{0});
+    }
+    maximum = asc_reduce_max(maximum);
+    asc_threadfence();
+    asc_syncthreads();
+    if (tid == 0) {
+        auto decision = kWorkspace.batch_decision.get_ptr(local);
+        asc_stcg(&decision->max_tokens, maximum);
+        // rank zero's threshold is held by lane zero of every rank.
+        const uint32_t backend = (maximum == 512 || maximum == 1024) ? uint32_t(layout::CombineBackend::kUrmaV5) :
+            ((maximum >= root_min && (maximum == 32 || maximum == 64 || maximum == 128 || maximum == 256))
+             ? uint32_t(layout::CombineBackend::kUrmaV0) : uint32_t(layout::CombineBackend::kMte));
+        asc_stcg(&decision->backend, backend);
+        asc_threadfence();
+        asc_stcg(&decision->epoch, epoch);
+        asc_threadfence();
+    }
+}
 template <const auto& kWorkspace>
 __aicore__ inline void finish_batch_decision(__gm__ uint8_t* local, uint32_t rank_idx, uint64_t epoch) {
-    const uint32_t bank = (epoch & 1u) * (kL2SectorBytes / (2 * sizeof(uint64_t)));
-    uint32_t max_tokens = 0, root_min = 32;
-    for (uint32_t src = 0; src < kWorkspace.config.num_ranks; ++src) {
-        auto slot = kWorkspace.batch_offers.template get_ptr<uint64_t>(local, src) + bank;
-        uint64_t seen;
-        wait_until([&]() __aicore__ {
-            seen = asc_load_dev(slot);
-            return seen != 0 && static_cast<uint32_t>(seen >> 32) == static_cast<uint32_t>(epoch);
-        }, [&]() __aicore__ { print_peer_timeout(rank_idx, 1, src, epoch, false); });
-        const uint32_t data = static_cast<uint32_t>(seen);
-        max_tokens = max(max_tokens, (data & kOfferCountMask) - 1);
-        if (src == 0) root_min = data >> kOfferCountBits;
-        asc_store_dev(slot, uint64_t{0});
-    }
-    const auto decision = kWorkspace.batch_decision.get_ptr(local);
-    asc_store_dev(&decision->max_tokens, max_tokens);
-    asc_store_dev(&decision->backend, static_cast<uint32_t>(layout::combine_backend(max_tokens, root_min)));
-    asc_sync_data_barrier(DSB_DDR);
-    asc_store_dev(&decision->epoch, epoch);
-    asc_sync_data_barrier(DSB_DDR);
+    asc_vf_call<vf_decide_batch<kWorkspace>>(dim3(32,1,1), local, rank_idx, epoch);
+    constexpr PipeEvent<PIPE_V, PIPE_S> ready{0};
+    notify<PIPE_V, PIPE_S>(ready);
+    wait<PIPE_V, PIPE_S>(ready);
 }
 
 template <const auto& kWorkspace>
