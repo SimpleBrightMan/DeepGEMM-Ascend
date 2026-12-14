@@ -5,6 +5,37 @@
 
 namespace deep_gemm::mega_moe::sched {
 
+// Flash EP64 experiments. The host restricts the shape before JIT compilation.
+#if defined(DEEP_GEMM_EARLY_B0) && DEEP_GEMM_EARLY_B0
+constexpr bool kEarlyB0 = true;
+#else
+constexpr bool kEarlyB0 = false;
+#endif
+
+// Both pull cursors evaluate this after resolving the same nonempty block.
+// AIV1 can already be here before the total number of blocks is available.
+constexpr __aicore__ bool assist_d1(uint32_t block, uint32_t valid_m, uint32_t expert_blocks) {
+    return block == 1 && expert_blocks == 1 && valid_m > 0 && valid_m <= kNumAICores;
+}
+
+struct SourceSlot { uint32_t rank, slot; };
+
+// First source with inclusive prefix > row. Equal adjacent prefixes are empty peers.
+template <uint32_t kRanks>
+__aicore__ inline SourceSlot first_wave_source(__gm__ uint32_t* prefix, uint32_t row) {
+    static_assert(kRanks && !(kRanks & (kRanks - 1)));
+    uint32_t src = 0, begin = 0;
+    #pragma unroll
+    for (uint32_t step = kRanks / 2; step; step >>= 1) {
+        const uint32_t end = asc_load_dev(prefix + src + step - 1);
+        if (end <= row) {
+            src += step;
+            begin = end;
+        }
+    }
+    return {src, row - begin};
+}
+
 // kNone means no current task; kDone means the schedule is exhausted
 enum class BlockPhase : uint32_t {kNone, kLinear1, kLinear2, kSharedLinear1, kSharedLinear2, kDone};
 
@@ -107,7 +138,7 @@ __aicore__ inline uint32_t combine_window_end(__gm__ uint8_t* buffer, uint32_t b
 
 // Replay the same routed task order on AIC and AIVs
 // Set block_phase to kNone when routed metadata is pending, or kDone when all tasks are exhausted
-template <const auto& kWorkspace, bool kLowLatency>
+template <const auto& kWorkspace, bool kLowLatency, bool kAdvanceB0 = kEarlyB0>
 __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t num_routed_m_blocks,
                                             LinearTaskState& state, uint32_t core_idx,
                                             BlockPhase& block_phase, bool metadata_ready = true,
@@ -170,6 +201,16 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
                 const uint32_t required_linear1_task_end = ceil_div(min(l2_base + kNumAICoresPerDomain, num_l2_tasks),
                     num_local_n_blocks[1]) * num_local_n_blocks[0];
                 is_linear1 = l1_base < required_linear1_task_end + (kLowLatency ? 2 * num_local_n_blocks[0] : kNumAICoresPerDomain);
+                if constexpr (kAdvanceB0) {
+                    // Swap only B0 with the third routed GMM1 wave on its 10 lanes
+                    // per domain. B1 still needs the original lookahead.
+                    static_assert(kLowLatency && num_local_n_blocks[0] == 9 && num_local_n_blocks[1] == 10);
+                    const uint32_t origin = (num_shared_l1_tasks + num_l1_tasks) % kNumAICoresPerDomain;
+                    const uint32_t lane = (local_core_idx + kNumAICoresPerDomain - origin) % kNumAICoresPerDomain;
+                    if (num_shared_m_blocks == 1 && num_routed_m_blocks == 6 && l2_base == 0 &&
+                        l1_base == 2 * kNumAICoresPerDomain && lane < num_local_n_blocks[1])
+                        is_linear1 = false;
+                }
             }
             phase = is_linear1 ? BlockPhase::kLinear1 : BlockPhase::kLinear2;
         }

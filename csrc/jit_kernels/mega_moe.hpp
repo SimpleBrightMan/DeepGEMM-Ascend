@@ -42,9 +42,21 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
                                       args.urma_channels != nullptr and args.urma_rows != nullptr),
                    "LL Combine requires prepared URMA V0 channels on EP8/16/32/64");
     const bool interleave_nz = is_low_latency and args.num_tokens <= 32;
+    // Opt-in, per-launch selection so one process can check all four schedules
+    // on the same weights, routes and symmetric allocation. Include it in the JIT key.
+    const int experiment = deep_jit::get_env<int>("DG_EP64_FIRST_WAVE", 0);
+    DJ_HOST_ASSERT(experiment >= 0 && experiment <= 3, "DG_EP64_FIRST_WAVE must be 0..3");
+    DJ_HOST_ASSERT(!experiment || (is_low_latency && !config.native_a4 && config.num_ranks == 64 &&
+                   config.num_experts == 384 && config.num_topk == 6 && config.num_shared_experts == 1 &&
+                   config.hidden == 5120 && config.intermediate_hidden == 2304 &&
+                   config.pod_union_sync == mega_moe::layout::PodUnionSync::kOff &&
+                   args.num_tokens > 0 && args.num_tokens <= kNumAICores),
+                   "DG_EP64_FIRST_WAVE requires Flash EP64 LL A8W4 with 1..32 local tokens");
     const auto code = std::format(R"(
 #define DEEP_GEMM_NATIVE_A4 {}
 #define DEEP_GEMM_COMBINE_URMA {}
+#define DEEP_GEMM_ASSIST_D1 {}
+#define DEEP_GEMM_EARLY_B0 {}
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
@@ -52,7 +64,7 @@ static void __instantiate() {{
 }}
 
 )",
-        config.native_a4 ? 1 : 0, is_low_latency ? 1 : 0,
+        config.native_a4 ? 1 : 0, is_low_latency ? 1 : 0, experiment & 1, (experiment >> 1) & 1,
         config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,

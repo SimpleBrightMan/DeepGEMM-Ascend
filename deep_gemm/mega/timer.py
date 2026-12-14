@@ -63,7 +63,7 @@ LANES = ('AIC', 'AIV0', 'AIV1')
 TRACKS = ('AIC_0', 'AIV_0', 'AIV_1_Dispatch', 'AIV_1_SwiGLU', 'AIV_1_Combine')
 WORK_TRACK = dict(zip(WORK_FAMILIES, (2, 3, 3, 4)))
 WORK_TRACK.update(AIV_COMBINE_URMA_SEND=4, AIV_COMBINE_CQE_WAIT=5)
-AIV0_ONLY = {'AIV_METADATA', 'AIV_GMM1_PROLOGUE_ISSUE', 'AIV_GMM2_PROLOGUE_ISSUE'}
+AIV0_ONLY = {'AIV_METADATA', 'AIV_GMM1_PROLOGUE_ISSUE', 'AIV_GMM2_PROLOGUE_ISSUE', 'AIV0_DISPATCH_D1'}
 AIV_BOTH = {'AIV_REDUCE_ISSUE', 'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC', 'AIV_FINAL_REDUCE_POLL'}
 ENVELOPES = {'KERNEL_TIMING', 'AIV1_SCHED_POLL', 'AIV_FINAL_REDUCE_POLL'}
 
@@ -145,6 +145,9 @@ def _decode(raw, rank):
                 raise ValueError(f'rank {rank} lane {lane}: invalid {family}[{index}] range {start}, {end}')
             if protocol in (9, 11) and lane_idx == 2 and family == 'AIV_GMM1_PROLOGUE_ISSUE':
                 family = 'AIV_SHARED_INPUT_EXPAND'
+            if protocol == 11 and lane_idx == 1 and family == 'AIV_DISPATCH_BLOCK':
+                # AIV0's experimental D1 span has no AIV1 work-tag record.
+                family = 'AIV0_DISPATCH_D1'
             if protocol in (9, 11) and family in ('AIV_SWIGLU_TILE', 'AIV_SHARED_SWIGLU_TILE'):
                 allowed = (1, 2)
             elif family.startswith('AIC_'):
@@ -161,7 +164,10 @@ def _decode(raw, rank):
                 raise ValueError(f'rank {rank} lane {lane}: unexpected event {family}')
             tile, rows = None, None
             args = {}
-            if family in WORK_FAMILIES:
+            if family == 'AIV0_DISPATCH_D1':
+                tile = 1
+                args.update(m_block=1, completion='AIV0_dispatched_submitted')
+            elif family in WORK_FAMILIES:
                 args = _work_tag(raw, core, family, index, count_end + N_CORE_COUNT * TAGS_PER_CORE, protocol, lane_idx)
                 if family != 'AIV_SHARED_SWIGLU_TILE':
                     tile = args['m_block']

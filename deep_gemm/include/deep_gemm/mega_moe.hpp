@@ -902,6 +902,83 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
     }
 }
 
+#if DEEP_GEMM_ASSIST_D1
+// After metadata, borrow one FP4 stage for a single-row LL pull. The normal
+// AIV1 cursor still owns D0, all subsequent blocks, and every Combine row.
+template <const auto& W, bool kTimer>
+__aicore__ inline void aiv0_dispatch_d1(__gm__ uint8_t* buffer, uint32_t rank_idx, uint32_t core_idx,
+                                        uint64_t active_bank, __ubuf__ int64_t* offsets,
+                                        PipelineTimer<kTimer>& timer) {
+    constexpr auto& config = W.config;
+    static_assert(!config.native_a4 && config.num_ranks == 64 && config.num_shared_experts == 1 &&
+                  config.pod_union_sync == layout::PodUnionSync::kOff);
+    constexpr uint32_t block = 1;
+    sched::ExpertCursor<W, true> expert{.rank_idx = rank_idx};
+    const uint32_t rows = expert.advance_to(buffer, block);
+    if (!sched::assist_d1(block, rows, expert.num_expert_m_blocks))
+        return;
+
+    // AIV0 never uses the AIV1 Dispatch timer slot. This span ends at
+    // publication submission, including on lanes without a row.
+    TimerScope<kTimer> trace(timer, AIV_DISPATCH_BLOCK);
+    constexpr ub_ptr<float8_e4m3_t> token(1, config.hidden, L0BSizeBytes);
+    constexpr ub_ptr<int16_t> sf(1, config.num_input_sf_pairs, token.offset(1));
+    constexpr ub_ptr<uint32_t> delta(1, 8, sf.offset(1));
+    static_assert(delta.offset(1) <= L0BSizeBytes + L0BSizeBytes / 2);
+    if (core_idx < rows) {
+        const auto local = expert.local_expert_idx;
+        const auto prefix = W.expert_src_m_end.get_ptr(buffer, local * config.src_m_end_gm_stride);
+        const uint32_t stride = asc_load_dev(W.expert_src_m_stride.get_ptr(buffer, local));
+        const uint32_t row = core_idx * stride % rows;
+        const auto [src, src_slot] = sched::first_wave_source<config.num_ranks>(prefix, row);
+        const auto record = W.fast_src_metadata.get_ptr(buffer, active_bank * layout::kFastSrcMetadataBankElems +
+            config.get_src_metadata_idx(local, src, src_slot, layout::kNumFastSrcSlotsPerExpert));
+        uint64_t metadata = 0;
+        comm::wait_until([&]() __aicore__ {
+            metadata = asc_load_dev(record);
+            if (metadata & layout::kRecordArrivalBit)
+                return true;
+            comm::backoff();
+            return false;
+        }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+        asc_store_dev(record, uint64_t{0});
+        const uint32_t route = static_cast<uint32_t>(metadata) & ~layout::kRecordArrivalBit;
+        const uint32_t idx = route / config.num_topk;
+        const auto peer = layout::SymBuffer::map(buffer, src, offsets);
+        constexpr uint32_t sf_bytes = config.num_input_sf_pairs * sizeof(int16_t);
+        copy_gm_to_ub(token, W.input.acts.data.get_ptr(peer, idx * config.hidden),
+                      config.hidden, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+        copy_gm_to_ub(sf, W.input.acts.sf.get_ptr(peer, idx * config.num_input_sf_pairs),
+                      sf_bytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+        notify<PIPE_MTE2, PIPE_MTE3>(kPullFull);
+        const auto dst = config.get_ring_m_idx(block, core_idx);
+        wait<PIPE_MTE2, PIPE_MTE3>(kPullFull);
+        copy_ub_to_gm(W.routed.l1_acts.data.get_ptr(buffer, dst * config.hidden),
+                      token.ptr(), 1, config.hidden, config.hidden, kWriteThroughShare);
+        copy_ub_to_gm(W.routed.l1_acts.sf.get_ptr(buffer, dst * config.num_input_sf_pairs),
+                      sf.ptr(), 1, config.num_input_sf_pairs, sf_bytes, kWriteThroughShare);
+        const auto slot = block * BLOCK_M + core_idx;
+        asc_store_dev(W.routed.topk_weights.template get_ptr<uint32_t>(buffer, slot), static_cast<uint32_t>(metadata >> 32));
+        const auto combine = config.get_combine_m_idx(route % config.num_topk, idx);
+        asc_store_dev(W.routed.src_metadata.get_ptr(buffer, slot), static_cast<uint32_t>(combine) | (src << 24));
+    }
+    // Same 32 contributions and payload-before-progress ordering as AIV1.
+    for (uint32_t i = 0; i < delta.shape_n; ++i)
+        delta.ptr()[i] = i == 0;
+    asc_sync_data_barrier(DSB_UB);
+    asc_sync_data_barrier(DSB_DDR);
+    const auto progress = W.progress.blocks.get_ptr(buffer, config.get_progress_idx(
+        layout::kDispatched, 1 + block, core_idx % layout::kNumProgressShards, W.num_max_progress_blocks));
+    asc_sync_pipe(PIPE_MTE3);
+    asc_set_atomic_add_int32();
+    copy_ub_to_gm(progress, delta.ptr(), 1, delta.shape_n, 32, asc_store_l2_cache_mode::NORMAL_LAST_VICTIM);
+    asc_set_atomic_none();
+    // MTE2 must not overwrite token, SF or the atomic delta while MTE3 reads them.
+    notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty);
+    wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty);
+}
+#endif
+
 #if DEEP_GEMM_NATIVE_A4
 template <uint32_t stage_idx, const auto& kWorkspace, bool kTimer>
 __aicore__ inline void quantize_half(__gm__ uint8_t* buffer, uint32_t task_idx, uint32_t pool_block_idx,
@@ -1783,6 +1860,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             pull.valid_m = pull.expert.advance_to(buffer, pull.pool_block_idx, &expert_m_begin, not metadata_ready);
             if (pull.valid_m == 0)
                 return;
+#if DEEP_GEMM_ASSIST_D1
+            if (sched::assist_d1(pull.pool_block_idx, pull.valid_m, pull.expert.num_expert_m_blocks)) {
+                ++pull.pool_block_idx;
+                return;
+            }
+#endif
             if (expert_m_begin == 0 or (kConfig.pod_union_fixed_m and not lag_enabled)) {
                 pull.src_m_end = kWorkspace.expert_src_m_end.get_ptr(buffer, pull.expert.local_expert_idx * kConfig.src_m_end_gm_stride);
                 for (uint32_t src_rank_idx = 0; src_rank_idx < kConfig.num_ranks; src_rank_idx += kDCacheLineBytes / sizeof(uint32_t))
@@ -2649,6 +2732,10 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         uint32_t phase0_blocks = 0;
         if constexpr (kConfig.pod_union_phases)
             phase0_blocks = asc_load_dev(kWorkspace.pod_phase0_blocks.get_ptr(buffer));
+#if DEEP_GEMM_ASSIST_D1
+        if (num_routed_m_blocks >= 2)
+            aiv0_dispatch_d1<kWorkspace>(buffer, rank_idx, core_idx, active_bank, ub_offsets, timer);
+#endif
         aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm, kInterleaveNZ>(
             buffer, output, num_tokens, rank_idx, active_bank, reduce, num_routed_m_blocks, phase0_blocks, weights, core_idx, rms_weight, rms_eps, timer);
 #endif

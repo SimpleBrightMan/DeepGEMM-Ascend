@@ -51,6 +51,15 @@ class Raw:
 
 
 class TimerTests(unittest.TestCase):
+    def test_aiv0_dispatch_has_no_aiv1_work_tag_dependency(self):
+        raw = Raw()
+        raw.event(1, 'AIV_DISPATCH_BLOCK', 1200, 1400, tile=1)
+        raw.event(2, 'AIV_DISPATCH_BLOCK', 1300, 1450, tile=0)
+        raw.event(2, 'AIV_DISPATCH_SYNC', 1450, 1500, tile=0)
+        _, events = timer._decode(raw, 0)
+        pulls = [(e[2], e[3], e[6], e[7]) for e in events if e[3] in ('AIV0_DISPATCH_D1', 'AIV_DISPATCH_BLOCK')]
+        self.assertEqual(pulls, [('AIV0', 'AIV0_DISPATCH_D1', 1400, 1), ('AIV1', 'AIV_DISPATCH_BLOCK', 1500, 0)])
+
     def test_timer_off_measurement_requires_correct_mode_and_common_clock(self):
         import shutil
         from types import SimpleNamespace
