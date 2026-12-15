@@ -1,21 +1,35 @@
 """One EP64 node. The local OpenSSH controller starts all eight workers."""
 import argparse
+import csv
 from functools import partial
 import os
 from pathlib import Path
 
-import torch
-import torch.distributed as dist
-
-import test_mega_moe as mm
-
 
 def select(mode):
     # The host reads this at every launch, including dry runs.
-    os.environ['DG_EP64_FIRST_WAVE'] = str(mode)
+    os.environ['DG_EP64_B0_VARIANT'] = str(mode)
+
+
+def check_writes(path, remote):
+    # AIV1 owns the same rows during Dispatch and Combine. The counter
+    # excludes checkpoint NOPs and includes ordinary and prepared WRITEs.
+    expected = [0] * 32
+    with path.open(newline='') as f:
+        for row in csv.DictReader(f):
+            if row['family'] == 'AIV_DISPATCH_BLOCK':
+                expected[int(row['core'])] += int(row['rows'])
+            elif row['family'] == 'AIV_COMBINE_BLOCK':
+                expected[int(row['core'])] -= int(row['rows'])
+    if expected != remote:
+        raise RuntimeError(f'{path}: remote WRITE count mismatch: expected {expected}, got {remote}')
 
 
 def run(local_rank, args):
+    import torch
+    import torch.distributed as dist
+    import test_mega_moe as mm
+
     rank, world, group = mm.init_dist(local_rank, 8)
     if world != 64:
         raise ValueError(f'Expected EP64, got EP{world}')
@@ -85,6 +99,7 @@ def run(local_rank, args):
             if not torch.equal(expected, case.y.view(torch.int16).cpu()):
                 raise RuntimeError(f'Rank {rank} changed output during mode {mode} trace')
             mm.export_trace(timer.cpu().numpy(), path, rank=rank, clock_alignment=alignment)
+            check_writes(path / f'rank{rank:04d}_timer.csv', case.buffer._combine_urma_rows.cpu().tolist())
             dist.barrier(group)
     finally:
         case.destroy()
@@ -92,6 +107,8 @@ def run(local_rank, args):
 
 
 if __name__ == '__main__':
+    import torch.multiprocessing
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--bs', type=int, required=True)

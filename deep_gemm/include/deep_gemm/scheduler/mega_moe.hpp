@@ -12,29 +12,11 @@ constexpr bool kEarlyB0 = true;
 constexpr bool kEarlyB0 = false;
 #endif
 
-// Both pull cursors evaluate this after resolving the same nonempty block.
-// AIV1 can already be here before the total number of blocks is available.
-constexpr __aicore__ bool assist_d1(uint32_t block, uint32_t valid_m, uint32_t expert_blocks) {
-    return block == 1 && expert_blocks == 1 && valid_m > 0 && valid_m <= kNumAICores;
-}
-
-struct SourceSlot { uint32_t rank, slot; };
-
-// First source with inclusive prefix > row. Equal adjacent prefixes are empty peers.
-template <uint32_t kRanks>
-__aicore__ inline SourceSlot first_wave_source(__gm__ uint32_t* prefix, uint32_t row) {
-    static_assert(kRanks && !(kRanks & (kRanks - 1)));
-    uint32_t src = 0, begin = 0;
-    #pragma unroll
-    for (uint32_t step = kRanks / 2; step; step >>= 1) {
-        const uint32_t end = asc_load_dev(prefix + src + step - 1);
-        if (end <= row) {
-            src += step;
-            begin = end;
-        }
-    }
-    return {src, row - begin};
-}
+#if defined(DEEP_GEMM_STAGGER_EXPERTS) && DEEP_GEMM_STAGGER_EXPERTS
+constexpr bool kStagger = true;
+#else
+constexpr bool kStagger = false;
+#endif
 
 // kNone means no current task; kDone means the schedule is exhausted
 enum class BlockPhase : uint32_t {kNone, kLinear1, kLinear2, kSharedLinear1, kSharedLinear2, kDone};
@@ -46,7 +28,7 @@ struct LinearTaskState {
 };
 
 // Map logical M-blocks to nonempty local experts
-template <const auto& kWorkspace, bool kLowLatency>
+template <const auto& kWorkspace, bool kLowLatency, bool kRotate = kStagger>
 struct ExpertCursor {
     uint32_t pool_block_end = 0;  // Exclusive M-block end
     uint32_t rank_idx = 0;
@@ -69,7 +51,15 @@ struct ExpertCursor {
         }
         while (pool_block_idx >= pool_block_end) {
             const uint32_t next_visit = expert_visit + 1u;
-            const uint32_t next_expert = phase_major ? next_visit % kNumLocalExperts : next_visit;
+            uint32_t next_expert = phase_major ? next_visit % kNumLocalExperts : next_visit;
+            if constexpr (kRotate) {
+                static_assert(kLowLatency && kNumLocalExperts == 6 && kConfig.num_ranks == 64 &&
+                              kConfig.pod_union_sync == layout::PodUnionSync::kOff);
+                // Rotate physical experts, not logical pool blocks. Preserve the end
+                // sentinel when early Dispatch scans past the last empty expert.
+                if ((rank_idx & 1u) && next_visit < kNumLocalExperts)
+                    next_expert = next_visit < 3 ? next_visit + 3 : next_visit - 3;
+            }
             // Zero means pending when checking metadata; real M-blocks always have valid rows.
             if (check_metadata and (next_expert >= kNumLocalExperts or asc_load_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, next_expert % kNumAICores)) == 0))
                 return 0;

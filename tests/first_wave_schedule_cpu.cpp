@@ -1,6 +1,5 @@
 #include <deep_gemm/scheduler/mega_moe.hpp>
 #include <cassert>
-#include <numeric>
 #include <vector>
 
 namespace mm = deep_gemm::mega_moe;
@@ -55,21 +54,35 @@ int main() {
         }
         assert(swaps == (blocks == 6 ? 20u : 0u));
     }
-    for (unsigned m = 0; m <= 256; ++m) {
-        assert(sched::assist_d1(1, m, 1) == (m > 0 && m <= 32));
-        assert(!sched::assist_d1(0, m, 1) && !sched::assist_d1(2, m, 1) && !sched::assist_d1(1, m, 2));
-    }
-    for (unsigned m = 1; m <= 32; ++m) {
-        for (unsigned step : {0u, 1u, 4u, 17u, 63u}) {
-            uint32_t prefix[64]{};
-            for (unsigned i = 0; i < m; ++i)
-                ++prefix[(63 + i * step) % 64];
-            std::partial_sum(prefix, prefix + 64, prefix);
-            for (unsigned row = 0; row < m; ++row) {
-                auto [rank, slot] = sched::first_wave_source<64>(prefix, row);
-                assert(rank == std::upper_bound(prefix, prefix + 64, row) - prefix);
-                assert(slot == row - (rank ? prefix[rank-1] : 0u));
+    // Prefix publication and the final cursor must agree even with empty
+    // experts, partial early metadata and more than one block per expert.
+    std::vector<uint8_t> gm(workspace.expert_src_m_stride.offset);
+    for (uint32_t rank : {0u, 1u, 62u, 63u}) {
+        for (uint32_t mask = 0; mask < 64; ++mask) {
+            const auto rows = [mask](unsigned e) { return mask & (1u << e) ? (e == 4 ? 270u : 32u) : 0u; };
+            for (unsigned e = 0; e < 6; ++e) {
+                *workspace.expert_src_m_end.get_ptr(gm.data(), e * workspace.config.src_m_end_gm_stride + 63) = rows(e);
+                *workspace.progress.metadata_ready.get_ptr(gm.data(), e) = 0;
             }
+            sched::ExpertCursor<workspace, true, true> early{.rank_idx = rank}, full{.rank_idx = rank};
+            uint32_t block = 0;
+            for (uint32_t visit = 0; visit < 6; ++visit) {
+                uint32_t e = (visit + (rank % 2) * 3) % 6;
+                assert(early.advance_to(gm.data(), block, nullptr, true) == 0);
+                *workspace.progress.metadata_ready.get_ptr(gm.data(), e) = 1;
+                uint32_t total = 0;
+                while (total < rows(e)) {
+                    uint32_t begin;
+                    const auto m = early.advance_to(gm.data(), block, &begin, true);
+                    assert(m > 0 && begin == total);
+                    assert(full.advance_to(gm.data(), block) == m);
+                    assert(full.local_expert_idx == e && early.local_expert_idx == e);
+                    total += m;
+                    ++block;
+                }
+                assert(total == rows(e));
+            }
+            assert(early.advance_to(gm.data(), block, nullptr, true) == 0);
         }
     }
 }

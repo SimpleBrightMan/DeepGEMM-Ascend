@@ -51,6 +51,20 @@ class Raw:
 
 
 class TimerTests(unittest.TestCase):
+    def test_dispatch_physical_expert_and_early_wqe(self):
+        raw = Raw()
+        raw.event(2, 'AIV_DISPATCH_BLOCK', 1200, 1300, n=4)
+        raw.event(2, 'AIV_DISPATCH_SYNC', 1300, 1400)
+        raw.event(1, 'AIV_GMM2_PROLOGUE_ISSUE', 1350, 1450)
+        raw.event(2, 'AIV_GMM2_PROLOGUE_ISSUE', 1500, 1600)
+        with TemporaryDirectory() as directory:
+            timer.export_trace(raw, directory)
+            with (Path(directory) / 'rank0000_timer.csv').open(newline='') as stream:
+                records = {r['family']: r for r in csv.DictReader(stream)}
+            self.assertEqual(records['AIV_DISPATCH_BLOCK']['local_expert'], '3')
+            self.assertEqual(records['AIV_WQE_PREPARE']['lane'], 'AIV1')
+            self.assertEqual(records['AIV_GMM2_PROLOGUE_ISSUE']['lane'], 'AIV0')
+
     def test_aiv0_dispatch_has_no_aiv1_work_tag_dependency(self):
         raw = Raw()
         raw.event(1, 'AIV_DISPATCH_BLOCK', 1200, 1400, tile=1)
